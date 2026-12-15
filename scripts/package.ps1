@@ -88,6 +88,26 @@ if (Test-Path $mnnDll) {
     Write-Host "  MNN.dll not found - static link mode, single exe!" -ForegroundColor Green
 }
 
+# DirectML.dll：ONNX Runtime 预编译包自带的 DirectML 执行提供器（GPU 加速）运行时
+# 需要它，且必须能按 exe 同目录找到。ort-sys 的 copy-dylibs 在 cargo ≥1.91 下会
+# 数错目录层级，所以这里显式带上（见 3rd_party/oar-ocr/Cargo.toml 的注释）。
+$directMl = Join-Path $ReleaseDir "DirectML.dll"
+if (-not (Test-Path $directMl)) {
+    $dfbin = Join-Path $env:LOCALAPPDATA "ort.pyke.io\dfbin\x86_64-pc-windows-msvc"
+    if (Test-Path $dfbin) {
+        $cached = Get-ChildItem -Path (Join-Path $dfbin "*\DirectML.dll") -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($cached) { $directMl = $cached.FullName }
+    }
+}
+if (Test-Path $directMl) {
+    Copy-Item $directMl $DistPath -Force
+    $dmlSize = [math]::Round((Get-Item $directMl).Length / 1MB, 2)
+    Write-Host "  DirectML.dll - $dmlSize MB" -ForegroundColor Green
+} else {
+    Write-Host "  DirectML.dll not found - GPU acceleration unavailable, CPU only" -ForegroundColor Yellow
+}
+
 # 4. Summary
 Write-Host "[4/4] Done!" -ForegroundColor Yellow
 Write-Host ""

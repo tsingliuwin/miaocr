@@ -1,11 +1,8 @@
-//! 屏幕截图 + OCR 统一分发入口。
+//! 屏幕截图 + OCR 统一分发入口，以及对已有图片做识别的入口。
 
 use anyhow::Result;
+use image::imageops::FilterType;
 use screenshots::Screen;
-
-use crate::engines::{clear_engines_except, ocr_oar_ocr, ocr_ocr_rs, ocr_paddle, ocr_rapid};
-use crate::native::ocr_baidu_aistudio;
-use crate::{binarize_bgra, ocr_tesseract, BackendType};
 
 #[cfg(target_os = "windows")]
 use windows::{
@@ -17,19 +14,68 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
-/// 截取指定屏幕区域并调用所选 OCR 引擎识别，返回文本。
-pub fn ocr_region(
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+use crate::engines::{clear_engines_except, ocr_oar_ocr, ocr_ocr_rs, ocr_paddle, ocr_rapid};
+use crate::native::ocr_baidu_aistudio;
+use crate::{binarize_bgra, ocr_tesseract, BackendType};
+
+/// 百度 AI Studio 云端 OCR 的参数。
+#[derive(Debug, Clone, Default)]
+pub struct BaiduOptions<'a> {
+    pub token: &'a str,
+    pub model: &'a str,
+    pub use_orientation: bool,
+    pub use_unwarping: bool,
+    pub use_chart: bool,
+}
+
+/// 自动挑选本机已装好的最佳本地 OCR 引擎，顺序是 PP-OCRv6、PP-OCRv5、系统原生。
+pub fn best_local_backend() -> BackendType {
+    if crate::detect_oar_ocr() {
+        return BackendType::OarOcr;
+    }
+    if crate::detect_ocr_rs() {
+        return BackendType::OcrRs;
+    }
+    if cfg!(target_os = "macos") {
+        return BackendType::MacNative;
+    }
+    BackendType::WindowsNative
+}
+
+/// 识别一张已有的图片（拖进来的文件、剪贴板里的截图等）。
+pub fn ocr_image(img: &image::DynamicImage, backend: BackendType) -> Result<String> {
+    ocr_image_with(img, backend, &BaiduOptions::default())
+}
+
+/// RGBA 图片转 BGRA 字节。两边都小于 500x400 的小图放大 2 倍，提高识别精度。
+fn to_bgra(img: &image::DynamicImage) -> (Vec<u8>, u32, u32) {
+    let rgba = if img.width() < 500 && img.height() < 400 {
+        img.resize_exact(img.width() * 2, img.height() * 2, FilterType::CatmullRom)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (width, height) = (rgba.width(), rgba.height());
+    let mut bytes = rgba.into_raw();
+    for px in bytes.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    (bytes, width, height)
+}
+
+/// 识别一张已有的图片，并带上云端引擎的参数。
+pub fn ocr_image_with(
+    img: &image::DynamicImage,
     backend: BackendType,
-    baidu_token: &str,
-    baidu_model: &str,
-    baidu_use_orientation: bool,
-    baidu_use_unwarping: bool,
-    baidu_use_chart: bool,
+    baidu: &BaiduOptions<'_>,
 ) -> Result<String> {
+    let (bgra, width, height) = to_bgra(img);
+    ocr_bgra(bgra, width, height, backend, baidu)
+}
+
+/// 截取一块屏幕区域，返回 RGBA 图片。坐标和尺寸都是物理像素。
+/// 调用方应把它放在后台线程上跑：截屏是阻塞调用。
+pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<image::DynamicImage> {
     let screens = Screen::all()?;
     if screens.is_empty() {
         return Err(anyhow::anyhow!("未检测到任何活动屏幕"));
@@ -58,58 +104,80 @@ pub fn ocr_region(
     let capture_height = height.min((info.height as i32 - local_y).max(0) as u32);
 
     if capture_width == 0 || capture_height == 0 {
-        return Ok(String::new());
+        return Err(anyhow::anyhow!("SCREEN_REGION_EMPTY"));
     }
 
-    let image = screen
+    let captured = screen
         .capture_area(local_x, local_y, capture_width, capture_height)
         .map_err(|e| anyhow::anyhow!("SCREEN_CAPTURE_FAILED: {}", e))?;
-    let raw: &[u8] = image.as_raw();
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        captured.width(),
+        captured.height(),
+        captured.into_raw(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("Failed to create image buffer"))?;
+    Ok(image::DynamicImage::ImageRgba8(buffer))
+}
 
-    // 动态缩放：对于小于 500x400 的中偏小选区，放大 2 倍以提升 OCR 解析精度
-    let (mut bgra, final_width, final_height) = if capture_width < 500 && capture_height < 400 {
-        // Reconstruct ImageBuffer from raw RGBA bytes
-        let img_buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
-            image.width(),
-            image.height(),
-            raw.to_vec(),
-        )
-        .ok_or_else(|| anyhow::anyhow!("Failed to create image buffer"))?;
-
-        // Scale up 2x using CatmullRom sharpening filter to improve OCR accuracy
-        let scaled_width = image.width() * 2;
-        let scaled_height = image.height() * 2;
-        let resized_img = image::imageops::resize(
-            &img_buffer,
-            scaled_width,
-            scaled_height,
-            image::imageops::FilterType::CatmullRom,
-        );
-
-        // Convert RGBA to BGRA
-        let bgra_bytes: Vec<u8> = resized_img
-            .as_raw()
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0], p[3]])
-            .collect();
-
-        (bgra_bytes, scaled_width, scaled_height)
-    } else {
-        // Convert RGBA to BGRA directly without resizing
-        let bgra_bytes: Vec<u8> = raw
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0], p[3]])
-            .collect();
-
-        (bgra_bytes, image.width(), image.height())
+/// 截取指定屏幕区域并调用所选 OCR 引擎识别，返回文本。
+pub fn ocr_region(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    backend: BackendType,
+    baidu_token: &str,
+    baidu_model: &str,
+    baidu_use_orientation: bool,
+    baidu_use_unwarping: bool,
+    baidu_use_chart: bool,
+) -> Result<String> {
+    let img = match capture_region(x, y, width, height) {
+        Ok(img) => img,
+        // 选区完全落在屏幕之外：没有内容可识别，不算失败。
+        Err(e) if e.to_string().contains("SCREEN_REGION_EMPTY") => return Ok(String::new()),
+        Err(e) => return Err(e),
     };
+    let (bgra, final_width, final_height) = to_bgra(&img);
 
-    // 仅对 WindowsNative 和 Tesseract 应用二值化预处理（PaddleOCR 等深度学习模型直接基于原图推理效果更好）
+    ocr_bgra(
+        bgra,
+        final_width,
+        final_height,
+        backend,
+        &BaiduOptions {
+            token: baidu_token,
+            model: baidu_model,
+            use_orientation: baidu_use_orientation,
+            use_unwarping: baidu_use_unwarping,
+            use_chart: baidu_use_chart,
+        },
+    )
+}
+
+/// 对一张 BGRA 图纸调用所选引擎识别。屏幕选区和文件图片最终都走这里。
+pub fn ocr_bgra(
+    mut bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    backend: BackendType,
+    baidu: &BaiduOptions<'_>,
+) -> Result<String> {
+    // 仅对 WindowsNative 和 Tesseract 应用二值化预处理（深度学习模型直接基于原图推理效果更好）
     if backend == BackendType::WindowsNative || backend == BackendType::Tesseract {
         binarize_bgra(&mut bgra);
     }
 
     clear_engines_except(backend);
+
+    // 系统原生与 Tesseract 的输出里常有多余空格和空行，统一收拾一下。
+    let clean = |text: String| -> String {
+        text.lines()
+            .map(|l: &str| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
     match backend {
         BackendType::WindowsNative => {
@@ -117,8 +185,8 @@ pub fn ocr_region(
             {
                 let bitmap = SoftwareBitmap::CreateWithAlpha(
                     BitmapPixelFormat::Bgra8,
-                    final_width as i32,
-                    final_height as i32,
+                    width as i32,
+                    height as i32,
                     BitmapAlphaMode::Premultiplied,
                 )?;
 
@@ -151,13 +219,13 @@ pub fn ocr_region(
                 let result = engine.RecognizeAsync(&bitmap)?.get()?;
                 let text = result.Text()?.to_string();
 
-                let clean: String = text
+                // Windows 原生引擎会在汉字之间插空格，这里去掉。
+                let no_spaces: String = text
                     .lines()
                     .map(|l: &str| l.replace(' ', ""))
                     .collect::<Vec<_>>()
                     .join("\n");
-
-                Ok(clean)
+                Ok(no_spaces)
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -167,82 +235,29 @@ pub fn ocr_region(
         BackendType::MacNative => {
             #[cfg(target_os = "macos")]
             {
-                let text = crate::native::ocr_mac_native(&bgra, final_width, final_height)?;
-                let clean: String = text
-                    .lines()
-                    .map(|l: &str| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Ok(clean)
+                Ok(clean(crate::native::ocr_mac_native(
+                    &bgra, width, height,
+                )?))
             }
             #[cfg(not(target_os = "macos"))]
             {
                 Err(anyhow::anyhow!("macOS 原生 OCR 仅支持 macOS 系统"))
             }
         }
-        BackendType::Tesseract => {
-            let text = ocr_tesseract(&bgra, final_width, final_height)?;
-            let clean: String = text
-                .lines()
-                .map(|l: &str| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(clean)
-        }
-        BackendType::PaddleOcr => {
-            let text = ocr_paddle(&bgra, final_width, final_height)?;
-            let clean: String = text
-                .lines()
-                .map(|l: &str| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(clean)
-        }
-        BackendType::RapidOcr => {
-            let text = ocr_rapid(&bgra, final_width, final_height)?;
-            let clean: String = text
-                .lines()
-                .map(|l: &str| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(clean)
-        }
-        BackendType::BaiduAiStudio => {
-            let text = ocr_baidu_aistudio(
-                &bgra,
-                final_width,
-                final_height,
-                baidu_token,
-                baidu_model,
-                baidu_use_orientation,
-                baidu_use_unwarping,
-                baidu_use_chart,
-            )?;
-            Ok(text)
-        }
-        BackendType::OcrRs => {
-            let text = ocr_ocr_rs(&bgra, final_width, final_height)?;
-            let clean: String = text
-                .lines()
-                .map(|l: &str| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(clean)
-        }
-        BackendType::OarOcr => {
-            let text = ocr_oar_ocr(&bgra, final_width, final_height)?;
-            let clean: String = text
-                .lines()
-                .map(|l: &str| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(clean)
-        }
+        BackendType::Tesseract => Ok(clean(ocr_tesseract(&bgra, width, height)?)),
+        BackendType::PaddleOcr => Ok(clean(ocr_paddle(&bgra, width, height)?)),
+        BackendType::RapidOcr => Ok(clean(ocr_rapid(&bgra, width, height)?)),
+        BackendType::BaiduAiStudio => ocr_baidu_aistudio(
+            &bgra,
+            width,
+            height,
+            baidu.token,
+            baidu.model,
+            baidu.use_orientation,
+            baidu.use_unwarping,
+            baidu.use_chart,
+        ),
+        BackendType::OcrRs => Ok(clean(ocr_ocr_rs(&bgra, width, height)?)),
+        BackendType::OarOcr => Ok(clean(ocr_oar_ocr(&bgra, width, height)?)),
     }
 }

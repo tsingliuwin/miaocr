@@ -1,0 +1,19 @@
+[package]
+name = "audio"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+# 录音与播放。0.18 用 windows 0.62，和 workspace 里已有的一致。
+cpal = "0.18"
+hound = "3.5"
+serde_json = "1"
+# 解码 mp3 / flac / ogg。默认特性里的 mkv / adpcm 也一并带着，依赖都在缓存里。
+# aac / isomp4 在 0.6 里不是默认特性（m4a、aac 要用），mp3 也要显式开
+symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4"] }
+modelhub = { path = "../modelhub" }
+
+[dev-dependencies]
+tempfile = "3"

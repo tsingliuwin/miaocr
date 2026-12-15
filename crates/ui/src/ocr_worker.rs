@@ -36,6 +36,9 @@ pub struct CaptureResult {
     pub origin: (i32, i32),
 }
 
+/// 屏幕区域：(x, y, 宽, 高)，物理像素。
+pub type Region = (i32, i32, u32, u32);
+
 /// 一条待处理任务，各变体自带一次性应答通道。
 pub enum OcrJob {
     /// 截取鼠标所在屏幕整屏并编码为 BMP（非 Windows 的覆盖窗口背景）。
@@ -47,7 +50,7 @@ pub enum OcrJob {
     /// Windows 原生选区：全局轮询鼠标，拖拽时只显示细边框。
     #[cfg(target_os = "windows")]
     PickRegion {
-        resp: smol::channel::Sender<Result<Option<(i32, i32, u32, u32)>, String>>,
+        resp: smol::channel::Sender<Result<Option<Region>, String>>,
     },
     /// 对屏幕区域执行 OCR。
     Region {
@@ -58,6 +61,30 @@ pub enum OcrJob {
         backend: BackendType,
         baidu: BaiduCfg,
         resp: smol::channel::Sender<anyhow::Result<String>>,
+    },
+    /// 截取一块屏幕区域并返回图片，给图片类工具当输入。
+    CaptureRegion {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        resp: smol::channel::Sender<Result<image::DynamicImage, String>>,
+    },
+    /// 对一张已有图片执行 OCR（拖进来的文件、剪贴板图片）。
+    ImageOcr {
+        image: image::DynamicImage,
+        backend: BackendType,
+        baidu: BaiduCfg,
+        resp: smol::channel::Sender<anyhow::Result<String>>,
+    },
+    /// 跑一个声明在常驻线程上执行的应用，事件写进 `events`。
+    RunApp {
+        app: &'static dyn apps::App,
+        item: usize,
+        input: apps::Input,
+        params: apps::Params,
+        cancel: apps::CancelToken,
+        events: smol::channel::Sender<crate::worker::JobEvent>,
     },
 }
 
@@ -73,7 +100,7 @@ pub fn spawn_ocr_worker() -> Sender<OcrJob> {
                     OcrJob::CaptureForSelect { cursor, resp } => {
                         let t0 = std::time::Instant::now();
                         let result = capture_for_select(cursor);
-                        crate::safe_eprint(&format!("[wk] CaptureForSelect 完成, 耗时 {:?}", t0.elapsed()));
+                        crate::logging::safe_eprint(&format!("[wk] CaptureForSelect 完成, 耗时 {:?}", t0.elapsed()));
                         let _ = smol::block_on(resp.send(result));
                     }
                     #[cfg(target_os = "windows")]
@@ -94,7 +121,7 @@ pub fn spawn_ocr_worker() -> Sender<OcrJob> {
                         resp,
                     } => {
                         let t0 = std::time::Instant::now();
-                        crate::safe_eprint(&format!("[wk] 收到 Region 任务 ({x},{y},{w}x{h}, {backend:?})"));
+                        crate::logging::safe_eprint(&format!("[wk] 收到 Region 任务 ({x},{y},{w}x{h}, {backend:?})"));
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             vision::ocr_region(
                                 x,
@@ -110,8 +137,59 @@ pub fn spawn_ocr_worker() -> Sender<OcrJob> {
                             )
                         }))
                         .unwrap_or_else(|p| Err(anyhow::anyhow!("OCR 引擎线程 panic: {p:?}")));
-                        crate::safe_eprint(&format!("[wk] Region 完成, 耗时 {:?}", t0.elapsed()));
+                        crate::logging::safe_eprint(&format!(
+                            "[wk] Region 完成, 耗时 {:?}",
+                            t0.elapsed()
+                        ));
                         let _ = smol::block_on(resp.send(result));
+                    }
+                    OcrJob::CaptureRegion {
+                        x,
+                        y,
+                        w,
+                        h,
+                        resp,
+                    } => {
+                        let result = vision::capture_region(x, y, w, h)
+                            .map_err(|e| format!("截屏失败: {e}"));
+                        let _ = smol::block_on(resp.send(result));
+                    }
+                    OcrJob::ImageOcr {
+                        image,
+                        backend,
+                        baidu,
+                        resp,
+                    } => {
+                        let t0 = std::time::Instant::now();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            vision::ocr_image_with(
+                                &image,
+                                backend,
+                                &vision::BaiduOptions {
+                                    token: &baidu.token,
+                                    model: &baidu.model,
+                                    use_orientation: baidu.use_orientation,
+                                    use_unwarping: baidu.use_unwarping,
+                                    use_chart: baidu.use_chart,
+                                },
+                            )
+                        }))
+                        .unwrap_or_else(|p| Err(anyhow::anyhow!("OCR 引擎线程 panic: {p:?}")));
+                        crate::logging::safe_eprint(&format!(
+                            "[wk] ImageOcr 完成, 耗时 {:?}",
+                            t0.elapsed()
+                        ));
+                        let _ = smol::block_on(resp.send(result));
+                    }
+                    OcrJob::RunApp {
+                        app,
+                        item,
+                        input,
+                        params,
+                        cancel,
+                        events,
+                    } => {
+                        crate::worker::run_app(app, item, input, params, events, cancel);
                     }
                 }
             }
@@ -139,7 +217,7 @@ fn capture_for_select(cursor: (i32, i32)) -> Result<CaptureResult, String> {
     }
     let frame = image::Frame::new(buf);
     let render = Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![frame]));
-    crate::safe_eprint(&format!(
+    crate::logging::safe_eprint(&format!(
         "[wk] capture+swap+render_image {:?} ({}x{})",
         t0.elapsed(),
         w,

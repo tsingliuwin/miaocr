@@ -43,14 +43,14 @@ mod imp {
         if !supported || granted {
             return true;
         }
-        crate::tlog("[PERM] 未授权屏幕录制, 正在请求");
+        crate::logging::tlog("[PERM] 未授权屏幕录制, 正在请求");
         let _ = request();
         // 请求返回只代表「弹过窗」，用户可能点了拒绝，必须复查
         let (granted_after, _) = preflight();
         if granted_after {
-            crate::tlog("[PERM] 屏幕录制权限已授予");
+            crate::logging::tlog("[PERM] 屏幕录制权限已授予");
         } else {
-            crate::tlog("[PERM] 仍未授权，请到 系统设置 → 隐私与安全性 → 屏幕录制 中开启");
+            crate::logging::tlog("[PERM] 仍未授权，请到 系统设置 → 隐私与安全性 → 屏幕录制 中开启");
         }
         granted_after
     }

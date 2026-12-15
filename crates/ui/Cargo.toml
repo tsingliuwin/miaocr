@@ -13,9 +13,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 agent = { path = "../agent" }
-gpui-kit = "0.9"
+apps = { path = "../apps" }
+audio = { path = "../audio" }
+gpui-kit = "0.13"
 image = "0.25"
+infer = { path = "../infer" }
 llm = { path = "../llm" }
+modelhub = { path = "../modelhub" }
 screenshots = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -32,6 +36,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_Storage_FileSystem",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

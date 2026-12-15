@@ -1,0 +1,19 @@
+[package]
+name = "infer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+image = "0.25"
+# 必须与 3rd_party/oar-ocr 解析到的版本完全一致：同一个二进制里出现两份
+# ort-sys 会链接两份 ONNX Runtime，直接符号冲突。
+# 特性也要对齐（见 oar-ocr 的 Cargo.toml）：不开 copy-dylibs。
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-native",
+    "api-24",
+] }

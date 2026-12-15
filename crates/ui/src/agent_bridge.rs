@@ -1,118 +1,15 @@
 //! Agent 桥接：组装 miaocr 系统提示词并调用 LLM，把「眼睛」与「大脑」接起来。
 //!
-//! 「问 AI」UI 已暂时下线（2026-11），本模块整体保留待恢复：
-//! 数据结构与 ~/.miaocr/agent_config.json 的读写不变，重新接线时
-//! 只需在 ocr_worker 恢复 Agent 任务并在 UI 加回输入框即可。
+//! 「问 AI」界面会在后续里程碑恢复：数据结构与 ~/.miaocr/agent_config.json 的读写
+//! 已经迁到 `settings.rs`，这里保留提示词组装和一次对话的执行逻辑。
 #![allow(dead_code)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent::{order, render_context_snapshot, PromptContext, PromptSection, SystemPrompt};
 use llm::{ChatMessage, OpenAiCompatibleClient};
-use serde::{Deserialize, Serialize};
 
-/// 应用数据目录（~/.miaocr）。
-pub fn data_dir() -> PathBuf {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let dir = home.join(".miaocr");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-/// Agent 配置（DeepSeek/OpenAI 兼容），持久化到 ~/.miaocr/agent_config.json。
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AgentConfig {
-    pub api_key: String,
-    pub model: String,
-    pub base_url: String,
-}
-
-impl Default for AgentConfig {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            model: "deepseek-chat".to_string(),
-            base_url: "https://api.deepseek.com".to_string(),
-        }
-    }
-}
-
-impl AgentConfig {
-    pub fn load() -> Self {
-        let path = data_dir().join("agent_config.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    #[allow(dead_code)]
-    pub fn save(&self) {
-        let path = data_dir().join("agent_config.json");
-        match serde_json::to_string_pretty(self) {
-            Ok(content) => {
-                if let Err(e) = std::fs::write(&path, content) {
-                    eprintln!("[config] 写入 {} 失败: {e}", path.display());
-                }
-            }
-            Err(e) => eprintln!("[config] 序列化 agent_config 失败: {e}"),
-        }
-    }
-}
-
-/// 引擎与界面设置，持久化到 ~/.miaocr/settings.json。
-/// 字段与旧 egui 版保持一致，两个前端可以互相读取。
-#[derive(Clone, Serialize, Deserialize, Default)]
-pub struct AppSettings {
-    #[serde(default)]
-    pub selected_backend: Option<String>,
-    #[serde(default)]
-    pub baidu_token: String,
-    #[serde(default)]
-    pub baidu_model: String,
-    #[serde(default)]
-    pub baidu_use_orientation: bool,
-    #[serde(default)]
-    pub baidu_use_unwarping: bool,
-    #[serde(default)]
-    pub baidu_use_chart: bool,
-}
-
-impl AppSettings {
-    pub fn load() -> Self {
-        let path = data_dir().join("settings.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self) {
-        let path = data_dir().join("settings.json");
-        match serde_json::to_string_pretty(self) {
-            Ok(content) => {
-                if let Err(e) = std::fs::write(&path, content) {
-                    // 不再静默失败：写不进去时至少要能在日志里看到
-                    eprintln!("[config] 写入 {} 失败: {e}", path.display());
-                }
-            }
-            Err(e) => eprintln!("[config] 序列化 settings 失败: {e}"),
-        }
-    }
-
-    /// 百度云端模型：空值回落到默认模型。
-    pub fn baidu_model(&self) -> &str {
-        if self.baidu_model.trim().is_empty() {
-            "PaddleOCR-VL-1.6"
-        } else {
-            &self.baidu_model
-        }
-    }
-}
+use crate::settings::AgentConfig;
 
 /// 交给 Agent 的运行时事实（进入 user-role 动态上下文快照）。
 #[derive(Clone, Default)]
@@ -272,16 +169,5 @@ mod tests {
         let body = snapshot_body(&AgentContext::default());
         assert!(body.contains("region: none"));
         assert!(!body.contains("Latest OCR text"));
-    }
-
-    #[test]
-    fn baidu_model_falls_back_when_empty() {
-        let s = AppSettings::default();
-        assert_eq!(s.baidu_model(), "PaddleOCR-VL-1.6");
-        let s2 = AppSettings {
-            baidu_model: "custom".into(),
-            ..Default::default()
-        };
-        assert_eq!(s2.baidu_model(), "custom");
     }
 }

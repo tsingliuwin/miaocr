@@ -1,5 +1,15 @@
 [workspace]
-members = ["crates/vision", "crates/ui", "crates/agent", "crates/llm", "crates/tools"]
+members = [
+    "crates/vision",
+    "crates/ui",
+    "crates/agent",
+    "crates/llm",
+    "crates/tools",
+    "crates/modelhub",
+    "crates/infer",
+    "crates/apps",
+    "crates/audio",
+]
 resolver = "2"
 
 # ── 构建配置 ─────────────────────────────────────────────────────────

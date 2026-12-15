@@ -1,12 +1,8 @@
-//! 引擎一键下载安装（PaddleOCR-json / PP-OCRv5 / oar-ocr / RapidOCR-json / Tesseract）。
+//! 引擎一键下载安装（PaddleOCR-json / RapidOCR-json / Tesseract，以及经 modelhub 的 OCR 模型包）。
 
 use std::sync::{Arc, Mutex};
 
-use crate::detect::{
-    detect_oar_ocr, detect_ocr_rs, detect_paddle, detect_rapid, detect_tesseract,
-    download_file_from_urls,
-    download_file_with_mirrors,
-};
+use crate::detect::{detect_paddle, detect_rapid, detect_tesseract};
 use crate::{data_dir, log, repaint, InstallState};
 
 /// 后台异步下载安装 PaddleOCR-json 引擎
@@ -101,156 +97,73 @@ pub fn start_paddle_install(state: Arc<Mutex<InstallState>>) {
     });
 }
 
-/// 后台异步下载安装 PP-OCRv5 模型
-pub fn start_ocr_rs_install(state: Arc<Mutex<InstallState>>) {
-    log("[INSTALL] PP-OCRv5 (ocr-rs) 模型下载开始");
+/// 通过 modelhub 下载安装模型包，并把进度映射到界面用的 `InstallState`。
+///
+/// OCR 的两个内置模型包改由 modelhub 统一管理（断点续传、校验和、暂停都由它
+/// 负责），这里只做状态转换，保持界面层的安装接口不变。
+fn install_pack(pack_id: &'static str, state: Arc<Mutex<InstallState>>) {
+    log(&format!("[INSTALL] {pack_id} 下载开始"));
+    if let Err(e) = modelhub::install(pack_id) {
+        // 已在下载或正在暂停：不算失败，交给下面的轮询去跟踪。
+        log(&format!("[INSTALL] {pack_id}: {e}"));
+    }
     std::thread::spawn(move || {
         let set = |s: InstallState| {
             *state.lock().unwrap() = s;
             repaint();
         };
-
-        let models_dir = data_dir().join("models");
-        let det_path = models_dir.join("PP-OCRv5_mobile_det.mnn");
-        let rec_path = models_dir.join("PP-OCRv5_mobile_rec.mnn");
-        let keys_path = models_dir.join("ppocr_keys_v5.txt");
-
-        let set_msg = |msg: String| {
-            set(InstallState::Installing(msg));
-        };
-
-        let is_valid = |path: &std::path::Path, min_size: u64| {
-            path.metadata().map(|m| m.len() >= min_size).unwrap_or(false)
-        };
-
-        if !is_valid(&det_path, 1024 * 1024) {
-            let _ = std::fs::remove_file(&det_path);
-            if let Err(e) = download_file_with_mirrors(
-                &det_path,
-                "zibo-chen/rust-paddle-ocr/raw/main/models/PP-OCRv5_mobile_det.mnn",
-                "检测模型 (约 4.5 MB)",
-                &set_msg,
-            ) {
-                let _ = std::fs::remove_file(&det_path);
-                set(InstallState::Failed(e.to_string()));
-                return;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            match modelhub::status(pack_id) {
+                modelhub::PackStatus::Downloading {
+                    done,
+                    total,
+                    file,
+                    speed_bps,
+                } => {
+                    let mut msg = format!(
+                        "正在下载 {}（{}/{}）",
+                        short_file(&file),
+                        modelhub::format_bytes(done),
+                        modelhub::format_bytes(total)
+                    );
+                    if speed_bps > 0 {
+                        msg.push_str(&format!("，{}", modelhub::format_speed(speed_bps)));
+                    }
+                    set(InstallState::Installing(msg));
+                }
+                modelhub::PackStatus::Ready => {
+                    log(&format!("[INSTALL] {pack_id} 下载及安装完成"));
+                    set(InstallState::Available);
+                    return;
+                }
+                modelhub::PackStatus::Failed(msg) => {
+                    log(&format!("[INSTALL] {pack_id} 安装失败: {msg}"));
+                    set(InstallState::Failed(msg));
+                    return;
+                }
+                // 尚未开始或被暂停：对界面来说就是「未安装」，再点一次即可继续。
+                modelhub::PackStatus::Missing { .. } | modelhub::PackStatus::Unknown => {
+                    set(InstallState::NotInstalled);
+                    return;
+                }
             }
-        }
-
-        if !is_valid(&rec_path, 5 * 1024 * 1024) {
-            let _ = std::fs::remove_file(&rec_path);
-            if let Err(e) = download_file_with_mirrors(
-                &rec_path,
-                "zibo-chen/rust-paddle-ocr/raw/main/models/PP-OCRv5_mobile_rec.mnn",
-                "识别模型 (约 15.7 MB)",
-                &set_msg,
-            ) {
-                let _ = std::fs::remove_file(&rec_path);
-                set(InstallState::Failed(e.to_string()));
-                return;
-            }
-        }
-
-        if !is_valid(&keys_path, 10 * 1024) {
-            let _ = std::fs::remove_file(&keys_path);
-            if let Err(e) = download_file_with_mirrors(
-                &keys_path,
-                "zibo-chen/rust-paddle-ocr/raw/main/models/ppocr_keys_v5.txt",
-                "字符集 (约 74 KB)",
-                &set_msg,
-            ) {
-                let _ = std::fs::remove_file(&keys_path);
-                set(InstallState::Failed(e.to_string()));
-                return;
-            }
-        }
-
-        if detect_ocr_rs() {
-            log("[INSTALL] PP-OCRv5 模型下载及安装完成");
-            set(InstallState::Available);
-        } else {
-            set(InstallState::Failed("模型下载已完成，但检测失败，请重试".to_string()));
         }
     });
 }
 
-/// 后台异步下载安装 oar-ocr 模型
+fn short_file(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// 后台异步下载安装 PP-OCRv5 模型
+pub fn start_ocr_rs_install(state: Arc<Mutex<InstallState>>) {
+    install_pack("ocr-ppocrv5-mnn", state);
+}
+
+/// 后台异步下载安装 oar-ocr 模型（PP-OCRv6）
 pub fn start_oar_ocr_install(state: Arc<Mutex<InstallState>>) {
-    log("[INSTALL] oar-ocr 模型下载开始");
-    std::thread::spawn(move || {
-        let set = |s: InstallState| {
-            *state.lock().unwrap() = s;
-            repaint();
-        };
-
-        let models_dir = data_dir().join("models");
-        let det_path = models_dir.join("ppocrv6_small_det.onnx");
-        let rec_path = models_dir.join("ppocrv6_small_rec.onnx");
-        let keys_path = models_dir.join("ppocrv6_dict.txt");
-
-        let set_msg = |msg: String| {
-            set(InstallState::Installing(msg));
-        };
-
-        let is_valid = |path: &std::path::Path, min_size: u64| {
-            path.metadata().map(|m| m.len() >= min_size).unwrap_or(false)
-        };
-
-        // PP-OCRv6 small 档（ONNX）来自 ModelScope 的 oar-ocr 官方模型仓库。
-        // 必须钉住 commit 下载：master 分支的 LFS 引用解析会返回 HTTP 200 +
-        // JSON 错误（"文件内容为空"），curl -f 拦不住，所以下载后还要按
-        // 最小体积校验兜底。
-        let files: [(std::path::PathBuf, u64, Vec<String>, &str); 3] = [
-            (
-                det_path,
-                5 * 1024 * 1024,
-                vec![String::from(
-                    "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/3f286c18c934050784bdf25dae4ccf55d197208d/pp-ocrv6_small_det.onnx",
-                )],
-                "PP-OCRv6 检测模型 (约 9.9 MB)",
-            ),
-            (
-                rec_path,
-                15 * 1024 * 1024,
-                vec![String::from(
-                    "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/1684bdef2329ac08227939501a49d91c9cc0d24a/pp-ocrv6_small_rec.onnx",
-                )],
-                "PP-OCRv6 识别模型 (约 21 MB)",
-            ),
-            (
-                keys_path,
-                50 * 1024,
-                vec![String::from(
-                    "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/f5adaf9b173ce1ac489cdf07fc9f001082f4371b/ppocrv6_dict.txt",
-                )],
-                "PP-OCRv6 字符集 (约 75 KB)",
-            ),
-        ];
-
-        for (path, min_size, urls, label) in &files {
-            if is_valid(path, *min_size) {
-                continue;
-            }
-            let _ = std::fs::remove_file(path);
-            if let Err(e) = download_file_from_urls(path, urls, label, &set_msg) {
-                let _ = std::fs::remove_file(path);
-                set(InstallState::Failed(e.to_string()));
-                return;
-            }
-            if !is_valid(path, *min_size) {
-                let _ = std::fs::remove_file(path);
-                set(InstallState::Failed(format!("{label} 下载不完整（体积校验未通过）")));
-                return;
-            }
-        }
-
-        if detect_oar_ocr() {
-            log("[INSTALL] PP-OCRv6 (oar-ocr) 模型下载及安装完成");
-            set(InstallState::Available);
-        } else {
-            set(InstallState::Failed("模型下载已完成，但检测失败，请重试".to_string()));
-        }
-    });
+    install_pack("ocr-ppocrv6", state);
 }
 
 /// 后台异步下载安装 RapidOCR-json 引擎

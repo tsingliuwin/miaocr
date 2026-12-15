@@ -81,7 +81,7 @@ pub type Region = (i32, i32, u32, u32);
 /// 返回 `Ok(None)` 表示取消（右键 / Esc / 超时），`Ok(Some(rect))` 表示完成。
 /// 单击（没有拖出足够大的区域）会原地重置，继续等待下一次拖拽。
 pub fn pick_region() -> Result<Option<Region>, String> {
-    crate::safe_eprint("[picker] start");
+    crate::logging::safe_eprint("[picker] start");
     unsafe {
         // 用户可能是按住左键点「选区」按钮进来的，先等这一下松开，
         // 否则会把按钮位置当成拖拽起点。
@@ -107,7 +107,7 @@ pub fn pick_region() -> Result<Option<Region>, String> {
                 return Err(e);
             }
         };
-        crate::safe_eprint(&format!("[picker] overlay {vw}x{vh} at ({vx},{vy})"));
+        crate::logging::safe_eprint(&format!("[picker] overlay {vw}x{vh} at ({vx},{vy})"));
 
         // 置顶显示（不抢焦点）。SetWindowPos 一步完成显示 + TOPMOST。
         let _ = SetWindowPos(
@@ -143,11 +143,11 @@ pub fn pick_region() -> Result<Option<Region>, String> {
         let _ = DestroyWindow(hwnd);
 
         if outcome.cancelled {
-            crate::safe_eprint("[picker] cancelled");
+            crate::logging::safe_eprint("[picker] cancelled");
             return Ok(None);
         }
         if let Some(region) = outcome.region {
-            crate::safe_eprint(&format!("[picker] done {region:?}"));
+            crate::logging::safe_eprint(&format!("[picker] done {region:?}"));
             return Ok(Some(region));
         }
         Ok(None)
@@ -276,7 +276,7 @@ impl Overlay {
         blt.map_err(|e| format!("截屏失败: {e}"))?;
         // GDI 可能批量执行，读 bits 前冲一下，保证 dim 拷贝读到最新像素。
         let _ = GdiFlush();
-        crate::safe_eprint(&format!("[picker] capture {:?} ({}x{})", t0.elapsed(), vw, vh));
+        crate::logging::safe_eprint(&format!("[picker] capture {:?} ({}x{})", t0.elapsed(), vw, vh));
 
         // 2) dim：把 bright 压暗到约 55%。
         let n = (vw as usize) * (vh as usize) * 4;
@@ -703,7 +703,7 @@ impl Overlay {
         for r in before.into_iter().chain(after).chain([self.hint_area]) {
             let _ = InvalidateRect(hwnd, Some(&r), false);
         }
-        crate::safe_eprint(&format!("[picker] down at {:?}", (pt.0 + self.vx, pt.1 + self.vy)));
+        crate::logging::safe_eprint(&format!("[picker] down at {:?}", (pt.0 + self.vx, pt.1 + self.vy)));
     }
 
     unsafe fn end_drag(&mut self, hwnd: HWND, pt: (i32, i32)) {
@@ -721,7 +721,7 @@ impl Overlay {
             (*self.outcome).region =
                 Some((sel.left + self.vx, sel.top + self.vy, w as u32, h as u32));
             (*self.outcome).finished = true;
-            crate::safe_eprint(&format!(
+            crate::logging::safe_eprint(&format!(
                 "[picker] up -> ({},{},{}x{})",
                 sel.left + self.vx,
                 sel.top + self.vy,
@@ -736,7 +736,7 @@ impl Overlay {
             for r in before.into_iter().chain(after).chain([self.hint_area]) {
                 let _ = InvalidateRect(hwnd, Some(&r), false);
             }
-            crate::safe_eprint("[picker] too small, reset");
+            crate::logging::safe_eprint("[picker] too small, reset");
         }
     }
 

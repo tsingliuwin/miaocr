@@ -11,6 +11,7 @@ pub mod native;
 pub mod region;
 pub mod detect;
 pub mod install;
+pub mod models;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -22,7 +23,10 @@ pub use engines::{ocr_oar_ocr, ocr_ocr_rs, ocr_paddle, ocr_rapid};
 pub use native::ocr_baidu_aistudio;
 #[cfg(target_os = "macos")]
 pub use native::ocr_mac_native;
-pub use region::ocr_region;
+pub use region::{
+    best_local_backend, capture_region, ocr_bgra, ocr_image, ocr_image_with, ocr_region,
+    BaiduOptions,
+};
 pub use detect::{
     detect_oar_ocr, detect_ocr_rs, detect_paddle, detect_rapid, detect_tesseract,
     download_file_with_mirrors, ensure_chi_sim,
@@ -31,6 +35,7 @@ pub use install::{
     start_oar_ocr_install, start_ocr_rs_install, start_paddle_install, start_rapid_install,
     start_tesseract_install,
 };
+pub use models::Cancelled as ModelCancelled;
 
 /// OCR 后端引擎枚举
 #[allow(dead_code)]

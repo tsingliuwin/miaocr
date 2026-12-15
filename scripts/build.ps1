@@ -18,13 +18,23 @@
 .PARAMETER Test
   跑单测（agent / tools / ui）。
 
+.PARAMETER Extra
+  额外要构建（或测试）的包，逗号分隔，例如 `-Extra modelhub,apps`。
+
+.PARAMETER Only
+  配合 -Extra 使用：只处理 Extra 里列出的包，不带主程序。
+
 .EXAMPLE
   .\scripts\build.ps1
   .\scripts\build.ps1 -Test
+  .\scripts\build.ps1 -Test -Extra modelhub,infer,apps
+  .\scripts\build.ps1 -Test -Extra modelhub,apps -Only
 #>
 param(
     [switch]$Check,
-    [switch]$Test
+    [switch]$Test,
+    [switch]$Only,
+    [string[]]$Extra = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,12 +49,32 @@ if (-not (Test-Path $vcvars)) {
 $tmp = Join-Path $root ".tmp"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
+# 主包加上 -Extra 指定的包，统一拼成 `-p a -p b` 的形式。
+$packages = @("-p", "miaocr-ui")
+if ($Test) {
+    $packages = @("-p", "agent") + $packages + @("-p", "tools")
+}
+if ($Only) {
+    if (-not $Extra) {
+        Write-Host "-Only 需要同时用 -Extra 指定要处理的包" -ForegroundColor Red
+        exit 1
+    }
+    $packages = @()
+}
+foreach ($pkg in $Extra) {
+    foreach ($name in ($pkg -split ",")) {
+        $name = $name.Trim()
+        if ($name) { $packages += @("-p", $name) }
+    }
+}
+$pkgArgs = $packages -join " "
+
 if ($Check) {
-    $argLine = "check -p miaocr-ui --offline"
+    $argLine = "check $pkgArgs --offline"
 } elseif ($Test) {
-    $argLine = "test -p agent -p tools -p miaocr-ui --offline"
+    $argLine = "test $pkgArgs --offline"
 } else {
-    $argLine = "build -p miaocr-ui --offline"
+    $argLine = "build $pkgArgs --offline"
 }
 
 Write-Host "> cargo $argLine" -ForegroundColor Cyan
@@ -60,6 +90,20 @@ if (-not $Check) {
     $exe = Join-Path $root "target\debug\miaocr.exe"
     if (Test-Path $exe) {
         icacls $exe /setintegritylevel medium | Out-Null
+
+        # DirectML.dll：ONNX Runtime 的预编译包自带 DirectML 执行提供器（GPU 加速），
+        # 运行时要在 exe 同目录找到它。ort-sys 的 copy-dylibs 在 cargo ≥1.91 的构建目录
+        # 布局下会数错层级（见 3rd_party/oar-ocr/Cargo.toml 的注释），所以由这里来放。
+        $dfbin = Join-Path $env:LOCALAPPDATA "ort.pyke.io\dfbin\x86_64-pc-windows-msvc"
+        if (Test-Path $dfbin) {
+            $directMl = Get-ChildItem -Path (Join-Path $dfbin "*\DirectML.dll") -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($directMl) {
+                $dest = Join-Path $root "target\debug\DirectML.dll"
+                Copy-Item $directMl.FullName $dest -Force
+                icacls $dest /setintegritylevel medium | Out-Null
+            }
+        }
     }
 }
 exit 0

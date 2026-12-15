@@ -99,6 +99,13 @@ version = "1.19"
 
 [dependencies.ort]
 version = "2.0.0-rc.10"
+# miaocr 本地改动：去掉默认特性里的 copy-dylibs。
+# copy-dylibs 会把预编译包里的 DirectML.dll 复制到「exe 所在目录」，但它用
+# 「OUT_DIR 往上数三层」来猜这个目录；cargo 1.91 起构建目录多了一层，会数错，
+# 并在往不存在的 examples 子目录复制时 panic。DLL 的摆放改由 scripts/build.ps1
+# 与 scripts/package.ps1 负责。其余特性与 ort 2.0.0-rc.12 的默认值保持一致。
+default-features = false
+features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"]
 
 [dependencies.rayon]
 version = "1.8"

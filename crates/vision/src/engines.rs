@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use crate::detect::{detect_oar_ocr, detect_ocr_rs};
+use crate::detect::detect_ocr_rs;
 use crate::{data_dir, log, save_temp_png, JsonOcrEngine};
 
 #[allow(dead_code)]
@@ -348,38 +348,45 @@ pub fn ocr_ocr_rs(bgra: &[u8], width: u32, height: u32) -> Result<String> {
     }
 }
 
+/// 本地 PP-OCR 的模型文件与检测参数：(检测模型, 识别模型, 字典, (阈值, 框阈值, 扩张比))。
+///
+/// PP-OCRv6（ONNX，small 档）优先；老安装只有 v5 文件时回落 v5。
+/// 检测后处理参数随模型版本切换：v6 官方 DB 默认
+/// （score 0.2 / box 0.45 / unclip 1.4，oar-ocr 0.10 预设同款），
+/// v5 沿用旧值（0.3 / 0.6 / 1.5）。
+fn oar_model_files() -> Option<(PathBuf, PathBuf, PathBuf, (f32, f32, f32))> {
+    let models_dir = data_dir().join("models");
+    let v6 = (
+        models_dir.join("ppocrv6_small_det.onnx"),
+        models_dir.join("ppocrv6_small_rec.onnx"),
+        models_dir.join("ppocrv6_dict.txt"),
+    );
+    if v6.0.exists() && v6.1.exists() && v6.2.exists() {
+        log("[OAR-OCR] 使用 PP-OCRv6 small (ONNX)");
+        return Some((v6.0, v6.1, v6.2, (0.2, 0.45, 1.4)));
+    }
+    let v5 = (
+        models_dir.join("ppocrv5_mobile_det.onnx"),
+        models_dir.join("ppocrv5_mobile_rec.onnx"),
+        models_dir.join("ppocrv5_dict.txt"),
+    );
+    if v5.0.exists() && v5.1.exists() && v5.2.exists() {
+        log("[OAR-OCR] 使用 PP-OCRv5 mobile (ONNX)");
+        return Some((v5.0, v5.1, v5.2, (0.3, 0.6, 1.5)));
+    }
+    None
+}
+
 pub fn ocr_oar_ocr(bgra: &[u8], width: u32, height: u32) -> Result<String> {
     let mut err_opt = None;
 
     let res = OAR_OCR_ENGINE.with(|cell| {
         let mut lock = cell.borrow_mut();
         if lock.is_none() {
-            if !detect_oar_ocr() {
+            let Some((det_path, rec_path, keys_path, (th, box_th, unclip))) = oar_model_files()
+            else {
                 err_opt = Some(anyhow::anyhow!("本地 oar-ocr 引擎模型未安装。请在界面中点击「安装」。"));
                 return None;
-            }
-            let models_dir = data_dir().join("models");
-            // PP-OCRv6（ONNX，small 档）优先；老安装只有 v5 文件时回落 v5。
-            // 检测后处理参数随模型版本切换：v6 官方 DB 默认
-            //（score 0.2 / box 0.45 / unclip 1.4，oar-ocr 0.10 预设同款），
-            // v5 沿用旧值（0.3 / 0.6 / 1.5）。
-            let v6 = (
-                models_dir.join("ppocrv6_small_det.onnx"),
-                models_dir.join("ppocrv6_small_rec.onnx"),
-                models_dir.join("ppocrv6_dict.txt"),
-            );
-            let use_v6 = v6.0.exists() && v6.1.exists() && v6.2.exists();
-            let (det_path, rec_path, keys_path, (th, box_th, unclip)) = if use_v6 {
-                log("[OAR-OCR] 使用 PP-OCRv6 small (ONNX)");
-                (v6.0, v6.1, v6.2, (0.2, 0.45, 1.4))
-            } else {
-                log("[OAR-OCR] 使用 PP-OCRv5 mobile (ONNX)");
-                (
-                    models_dir.join("ppocrv5_mobile_det.onnx"),
-                    models_dir.join("ppocrv5_mobile_rec.onnx"),
-                    models_dir.join("ppocrv5_dict.txt"),
-                    (0.3, 0.6, 1.5),
-                )
             };
 
             match oar_ocr::pipeline::OAROCRBuilder::new(
@@ -446,4 +453,49 @@ pub fn ocr_oar_ocr(bgra: &[u8], width: u32, height: u32) -> Result<String> {
     } else {
         Ok(res.unwrap_or_default())
     }
+}
+
+thread_local! {
+    static OAR_REC_ONLY: RefCell<Option<oar_ocr::predictor::TextRecPredictor>> = RefCell::new(None);
+}
+
+/// 只做文字识别、不做检测：把整张图片当作一行文字来读。
+///
+/// 表格识别里单元格的位置已经由表格模型给出，而检测模型偶尔会在单元格的小图上
+/// 漏检文字；这时可以把整块单元格直接交给识别模型。需要 PP-OCRv6 或 v5 的识别模型。
+pub fn ocr_line(img: &image::DynamicImage) -> Result<String> {
+    OAR_REC_ONLY.with(|cell| {
+        let mut predictor = cell.borrow_mut();
+        if predictor.is_none() {
+            let Some((_, rec_path, keys_path, _)) = oar_model_files() else {
+                return Err(anyhow::anyhow!(
+                    "本地 oar-ocr 引擎模型未安装。请在界面中点击「安装」。"
+                ));
+            };
+            let dict: Vec<String> = std::fs::read_to_string(&keys_path)
+                .map_err(|e| anyhow::anyhow!("读取字典失败 {}: {}", keys_path.display(), e))?
+                .lines()
+                .map(str::to_string)
+                .collect();
+            *predictor = Some(
+                oar_ocr::predictor::TextRecPredictorBuilder::new()
+                    .model_input_shape([3, 48, 320])
+                    .character_dict(dict)
+                    .score_thresh(0.0)
+                    .build(&rec_path)
+                    .map_err(|e| anyhow::anyhow!("初始化 oar-ocr 识别模型失败: {:?}", e))?,
+            );
+        }
+        use oar_ocr::core::StandardPredictor;
+        let result = predictor
+            .as_ref()
+            .expect("上面已经初始化")
+            .predict(vec![img.to_rgb8()], None)
+            .map_err(|e| anyhow::anyhow!("oar-ocr 识别失败: {:?}", e))?;
+        Ok(result
+            .rec_text
+            .first()
+            .map(|text| text.to_string())
+            .unwrap_or_default())
+    })
 }

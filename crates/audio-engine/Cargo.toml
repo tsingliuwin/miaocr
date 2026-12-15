@@ -1,0 +1,30 @@
+[package]
+name = "miaocr-audio-engine"
+version = "0.1.0"
+edition = "2021"
+description = "喵Agent 的音频引擎子进程：封装 sherpa-onnx（语音识别、语音合成、语音活动检测）"
+license = "MIT"
+publish = false
+
+# 这个 crate 不在 workspace 里：它直接依赖官方 sherpa-onnx（自带一份 ONNX Runtime），
+# 必须单独构建成独立进程，不能和主程序静态链接的 ort 混在一起。
+# 构建见 scripts/build-audio.ps1。
+
+# 空的 workspace 表：声明自己是独立的根，cargo 不会把它并入上层 workspace。
+[workspace]
+
+[dependencies]
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+
+[[bin]]
+name = "miaocr-audio-engine"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
