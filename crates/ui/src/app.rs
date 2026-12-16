@@ -23,21 +23,37 @@ use crate::logging::tlog;
 use crate::models_page::ModelsPage;
 use crate::ocr_worker::OcrJob;
 use crate::pages::asr::{AsrPage, ASR_APP_ID};
+use crate::pages::chat::{ChatPage, CHAT_PAGE_ID};
+use crate::pages::compose::live::{LiveCaptionPage, CAPTION_APP_ID};
+use crate::pages::compose::translate::{TranslatePage, TRANSLATE_APP_ID};
 use crate::pages::ocr::OcrPage;
 use crate::pages::tool::ToolPage;
 use crate::pages::tts::{TtsPage, TTS_APP_ID};
 use crate::settings::{AppSettings, ThemeSetting};
+use crate::tray::{self, Hotkey, TrayAction};
 use crate::settings_page::SettingsPage;
 use crate::win_top;
 
-/// 有专用页面的应用：文字识别（引擎选择、实时选区）、语音识别、语音合成。
-/// 其余应用都走通用工作台。
+/// 根视图的弱引用：结果浮窗这种不在主窗口里的界面要借它跳转页面。
+static SHELL: std::sync::Mutex<Option<WeakEntity<AppShell>>> = std::sync::Mutex::new(None);
+
+/// 有专用页面的应用：文字识别（引擎选择、实时选区）、语音识别、语音合成、
+/// 截图翻译朗读（流水线）、实时字幕。其余应用都走通用工作台。
+const SPECIAL_PAGES: &[&str] = &[
+    OCR_APP_ID,
+    ASR_APP_ID,
+    TTS_APP_ID,
+    TRANSLATE_APP_ID,
+    CAPTION_APP_ID,
+];
 pub const OCR_APP_ID: &str = "ocr";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,
     Tool(AppId),
+    /// 「问 AI」对话页。
+    Chat,
     Models,
     Settings,
 }
@@ -51,12 +67,23 @@ pub struct AppShell {
     ocr: Entity<OcrPage>,
     asr: Entity<AsrPage>,
     tts: Entity<TtsPage>,
+    translate: Entity<TranslatePage>,
+    live: Entity<LiveCaptionPage>,
+    chat: Entity<ChatPage>,
     tools: HashMap<AppId, Entity<ToolPage>>,
     models: Entity<ModelsPage>,
     settings_page: Entity<SettingsPage>,
     /// 上次看到的模型中心版本号，变了才重绘状态条。
     hub_version: u64,
     tick_count: u32,
+    /// 主窗口。缩到托盘之后要靠它把窗口叫回来，截图识别也在它的页面里发起。
+    window: AnyWindowHandle,
+    /// 结果浮窗要不要抢焦点（`--no-focus` 启动时不抢）。
+    popup_focus: bool,
+    /// 已经交给托盘线程的快捷键；设置变了才重新注册。
+    hotkey_applied: Option<Hotkey>,
+    /// 状态条右侧临时显示的一句话（快捷键注册失败之类）。
+    notice: Option<(String, std::time::Instant)>,
 }
 
 /// 按设置切换主题。
@@ -82,12 +109,16 @@ impl AppShell {
         let ocr = cx.new(|cx| OcrPage::new(jobs.clone(), settings.clone(), cx));
         let asr = cx.new(|cx| AsrPage::new(settings.clone(), cx));
         let tts = cx.new(|cx| TtsPage::new(window, settings.clone(), cx));
+        let translate = cx
+            .new(|cx| TranslatePage::new(jobs.clone(), settings.clone(), window, cx));
+        let live = cx.new(|cx| LiveCaptionPage::new(settings.clone(), cx));
+        let chat = cx.new(|cx| ChatPage::new(window, cx));
         let models = cx.new(|_| ModelsPage::new(settings.clone()));
         let settings_page = cx.new(|cx| SettingsPage::new(window, settings.clone(), cx));
 
         let mut tools = HashMap::new();
         for app in apps::all().iter() {
-            if [OCR_APP_ID, ASR_APP_ID, TTS_APP_ID].contains(&app.meta().id) {
+            if SPECIAL_PAGES.contains(&app.meta().id) {
                 continue;
             }
             let page = cx
@@ -95,8 +126,9 @@ impl AppShell {
             tools.insert(app.meta().id, page);
         }
 
+        let popup_focus = !std::env::args().any(|a| a == "--no-focus");
         let mut shell = Self {
-            settings,
+            settings: settings.clone(),
             route: Route::Home,
             sidebar_collapsed,
             topmost: false,
@@ -104,14 +136,34 @@ impl AppShell {
             ocr,
             asr,
             tts,
+            translate,
+            live,
+            chat,
             tools,
             models,
             settings_page,
             hub_version: modelhub::version(),
             tick_count: 0,
+            window: window.window_handle(),
+            popup_focus,
+            hotkey_applied: None,
+            notice: None,
         };
         let weak = cx.entity().downgrade();
-        shell.home.update(cx, |home, _| home.attach_shell(weak));
+        shell.home.update(cx, |home, _| home.attach_shell(weak.clone()));
+        shell.ocr.update(cx, |page, _| page.attach_shell(weak.clone()));
+        shell.chat.update(cx, |page, _| page.attach_shell(weak));
+        *SHELL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.entity().downgrade());
+        // 托盘图标和全局快捷键。`--no-tray` 关掉它（调试脚本用，免得抢走用户自己那份程序的快捷键）
+        if std::env::args().any(|a| a == "--no-tray") {
+            tlog("tray: --no-tray，不启动托盘");
+        } else {
+            let hotkey = settings.read(cx).hotkey();
+            if tray::start(hotkey) {
+                shell.hotkey_applied = hotkey;
+            }
+        }
+        sync_external_config();
         shell.route = start_route;
 
         // 轮询模型中心：有变化才重绘；顺带每 5 秒对照一次磁盘。
@@ -129,6 +181,12 @@ impl AppShell {
         self.tick_count = self.tick_count.wrapping_add(1);
         if self.tick_count % 17 == 0 {
             modelhub::refresh();
+            sync_external_config();
+        }
+        self.pump_tray(cx);
+        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(8)) {
+            self.notice = None;
+            cx.notify();
         }
         let version = modelhub::version();
         if version == self.hub_version {
@@ -141,6 +199,8 @@ impl AppShell {
         self.ocr.update(cx, |_, cx| cx.notify());
         self.asr.update(cx, |_, cx| cx.notify());
         self.tts.update(cx, |_, cx| cx.notify());
+        self.translate.update(cx, |_, cx| cx.notify());
+        self.live.update(cx, |_, cx| cx.notify());
         self.models.update(cx, |_, cx| cx.notify());
         for page in self.tools.values() {
             page.update(cx, |_, cx| cx.notify());
@@ -171,6 +231,16 @@ impl AppShell {
             self.navigate(Route::Tool(ASR_APP_ID), cx);
         }
         if !images.is_empty() {
+            // 正停在截图翻译朗读页：图片交给它
+            if let Route::Tool(id) = &self.route {
+                if *id == TRANSLATE_APP_ID {
+                    self.translate.update(cx, |page, cx| {
+                        use crate::workbench::ImageInput as _;
+                        page.receive_paths(images, cx)
+                    });
+                    return;
+                }
+            }
             let current_tool = match &self.route {
                 Route::Tool(id) if *id != OCR_APP_ID => self
                     .tools
@@ -224,11 +294,103 @@ impl AppShell {
         self.navigate(Route::Tool(OCR_APP_ID), cx);
     }
 
+    /// 去「问 AI」对话页；`text` 是要附上的识别文字（没有就只是跳过去）。
+    pub(crate) fn ask_ai(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.chat.update(cx, |page, cx| page.set_context(text, cx));
+        self.navigate(Route::Chat, cx);
+    }
+
     /// 跳到文字识别页并开始截图选区。
     pub(crate) fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Route::Tool(OCR_APP_ID), cx);
         self.ocr
             .update(cx, |page, cx| page.start_select(window, cx));
+    }
+
+    /// 托盘和快捷键那边的动作；快捷键设置变了就重新注册。
+    fn pump_tray(&mut self, cx: &mut Context<Self>) {
+        for action in tray::take_actions() {
+            match action {
+                TrayAction::Show => self.reveal(cx),
+                TrayAction::Snip => self.snip(cx),
+                TrayAction::Quit => {
+                    tlog("tray: 从托盘退出");
+                    tray::stop();
+                    // shutdown 收掉窗口和退出回调，quit 才真正结束消息循环
+                    cx.shutdown();
+                    cx.quit();
+                    return;
+                }
+                TrayAction::HotkeyError(message) => {
+                    tlog(&format!("tray: {message}"));
+                    self.notice = Some((message, std::time::Instant::now()));
+                }
+            }
+        }
+        let wanted = self.settings.read(cx).hotkey();
+        if wanted != self.hotkey_applied && tray::running() {
+            tray::set_hotkey(wanted);
+            self.hotkey_applied = wanted;
+            tlog(&format!("tray: 快捷键改为 {}", wanted.map(|hotkey| hotkey.to_string()).unwrap_or_else(|| "不启用".into())));
+        }
+    }
+
+    /// 把主窗口叫到前台（缩到托盘之后，或者从结果浮窗跳回来）。
+    pub(crate) fn reveal(&mut self, cx: &mut Context<Self>) {
+        let _ = self.window.update(cx, |_, window, cx| {
+            if !win_top::is_hidden(window) {
+                window.activate_window();
+                return;
+            }
+            // 藏着的这段时间 gpui 收不到鼠标事件，各元素缓存的悬停状态停在藏之前；
+            // 按鼠标现在的真实位置补一次，否则关闭按钮会按悬停色画（见 win_top::refresh_hover），
+            // 然后让下一帧用补过的状态重画
+            win_top::refresh_hover(window, cx);
+            window.refresh();
+            // 交换链里留着的那一帧还是藏之前的样子，直接显示会先闪一下旧画面：
+            // 先让 DWM 不合成这个窗口，等新的一帧提交了再露出来（见 win_top::cloak）
+            let cloaked = win_top::cloak(window, true);
+            win_top::unhide(window);
+            window.activate_window();
+            if !cloaked {
+                return;
+            }
+            // 等新的一帧画完、提交之后再撤掉 cloak。`on_next_frame` 的回调在一帧的开头跑，
+            // 所以在第一个回调里再注册一个，它要等这一帧提交之后才轮到。
+            //
+            // 这两步必须放在最后：gpui 处理帧请求时先把已注册的回调取出来再执行，而上面的
+            // `unhide` / `activate_window` 会在本次更新途中同步触发一次取帧，那次取帧更新不了
+            // 正被借用的 App，取出来的回调就丢了——窗口会一直 cloak 到兜底定时器把它放开。
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, _| {
+                    win_top::cloak(window, false);
+                });
+            });
+            // 兜底：帧回调万一丢了或者一直不来，也不能让窗口一直露不出来
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                Timer::after(std::time::Duration::from_millis(300)).await;
+                let _ = handle.update(cx, |_, window, _| win_top::cloak(window, false));
+            })
+            .detach();
+        });
+    }
+
+    /// 把主窗口叫到前台，再去「问 AI」。`text` 是要附上的识别文字。
+    pub(crate) fn reveal_and_ask_ai(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        // 先跳页面、后叫回窗口：`reveal` 要把帧回调注册在本次更新的最后（原因见它的注释）
+        self.ask_ai(text, cx);
+        self.reveal(cx);
+    }
+
+    /// 截图识别：框选一块屏幕，识别后在选区旁弹出结果。
+    /// 托盘菜单和全局快捷键走这条流程，主窗口缩在托盘里时也能用。
+    pub(crate) fn snip(&mut self, cx: &mut Context<Self>) {
+        let ocr = self.ocr.clone();
+        let focus = self.popup_focus;
+        let _ = self.window.update(cx, move |_, window, cx| {
+            ocr.update(cx, |page, cx| page.start_snip(window, cx, focus))
+        });
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -344,6 +506,7 @@ impl AppShell {
             Route::Tool(id) => apps::get(id)
                 .map(|a| a.meta().name.to_string())
                 .unwrap_or_default(),
+            Route::Chat => "问 AI".to_string(),
             Route::Models => "模型下载与管理".to_string(),
             Route::Settings => "偏好设置".to_string(),
         }
@@ -401,7 +564,17 @@ impl AppShell {
             }
         }
 
-        sidebar.child(
+        sidebar
+            .child(
+                SidebarGroup::new("智能助手").child(self.nav_item(
+                    CHAT_PAGE_ID,
+                    "问 AI",
+                    IconName::Sparkles,
+                    Route::Chat,
+                    cx,
+                )),
+            )
+            .child(
             SidebarGroup::new("管理")
                 .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx))
                 .child(self.nav_item("settings", "设置", IconName::Settings, Route::Settings, cx)),
@@ -414,6 +587,11 @@ impl AppShell {
             Route::Tool(id) if *id == OCR_APP_ID => self.ocr.clone().into_any_element(),
             Route::Tool(id) if *id == ASR_APP_ID => self.asr.clone().into_any_element(),
             Route::Tool(id) if *id == TTS_APP_ID => self.tts.clone().into_any_element(),
+            Route::Tool(id) if *id == TRANSLATE_APP_ID => {
+                self.translate.clone().into_any_element()
+            }
+            Route::Tool(id) if *id == CAPTION_APP_ID => self.live.clone().into_any_element(),
+            Route::Chat => self.chat.clone().into_any_element(),
             Route::Tool(id) => match self.tools.get(*id) {
                 Some(page) => page.clone().into_any_element(),
                 None => div().p_6().child("这个应用还没有页面").into_any_element(),
@@ -487,9 +665,20 @@ impl AppShell {
             );
         }
 
-        let right = h_flex()
-            .gap_3()
-            .child(format!("CPU · {} 线程", infer::threads()))
+        let mut right = h_flex().gap_3();
+        if let Some((message, _)) = &self.notice {
+            right = right
+                .child(div().text_xs().text_color(theme.danger).child(message.clone()));
+        }
+        let right = right
+            .child(format!(
+                "{} · {} 线程",
+                match infer::device() {
+                    infer::Device::Gpu => "GPU",
+                    _ => "CPU",
+                },
+                infer::threads()
+            ))
             .child(format!(
                 "已加载 {}",
                 modelhub::format_bytes(infer::SessionCache::global().loaded_bytes())
@@ -497,6 +686,23 @@ impl AppShell {
             .child(concat!("v", env!("CARGO_PKG_VERSION")));
 
         StatusBar::new().left(left).right(right)
+    }
+}
+
+impl AppShell {
+    /// 根视图（主窗口还在时才有）。给主窗口之外的界面用：结果浮窗要靠它跳转页面。
+    pub(crate) fn global() -> Option<Entity<AppShell>> {
+        SHELL
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(WeakEntity::upgrade))
+    }
+}
+
+impl Drop for AppShell {
+    fn drop(&mut self) {
+        // 主窗口关掉了：不管进程还留不留，托盘图标都收掉
+        tray::stop();
     }
 }
 
@@ -534,6 +740,18 @@ pub(crate) fn titlebar_clickable(child: impl IntoElement) -> Div {
         })
 }
 
+/// 把「问 AI」的接口配置和结果保存目录同步给应用层和工具箱：
+/// 启动时调用一次，之后隔几秒对一次，设置页改了就能生效。
+fn sync_external_config() {
+    let config = crate::settings::AgentConfig::load();
+    apps::set_llm_config(apps::LlmConfig {
+        base_url: config.base_url,
+        api_key: config.api_key,
+        model: config.model,
+    });
+    tools::set_output_dir(crate::settings::AppSettings::load().output_dir());
+}
+
 /// 横向弹性容器。
 pub(crate) fn h_flex() -> Div {
     div().flex().flex_row().items_center()
@@ -548,6 +766,7 @@ fn route_label(route: &Route) -> &'static str {
     match route {
         Route::Home => "首页",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
+        Route::Chat => "问 AI",
         Route::Models => "模型管理",
         Route::Settings => "设置",
     }

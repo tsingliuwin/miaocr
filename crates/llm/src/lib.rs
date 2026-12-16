@@ -86,6 +86,7 @@ pub trait LlmClient: Send + Sync {
 pub struct OpenAiCompatibleClient {
     base_url: String,
     api_key: String,
+    agent: ureq::Agent,
 }
 
 impl OpenAiCompatibleClient {
@@ -93,8 +94,19 @@ impl OpenAiCompatibleClient {
         Self {
             base_url: base_url.into(),
             api_key: api_key.into(),
+            agent: http_agent(),
         }
     }
+}
+
+/// 带超时的 HTTP 客户端：连不上、或者模型半路不出声时给调用方一个明确的错误，
+/// 而不是一直挂着。不设整体超时，长回答照样能等回来。
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(20))
+        .timeout_read(std::time::Duration::from_secs(180))
+        .timeout_write(std::time::Duration::from_secs(30))
+        .build()
 }
 
 impl OpenAiCompatibleClient {
@@ -130,7 +142,9 @@ impl LlmClient for OpenAiCompatibleClient {
             body["tools"] = json!(req.tools);
         }
 
-        let resp = ureq::post(&url)
+        let resp = self
+            .agent
+            .post(&url)
             .set("Authorization", &format!("Bearer {}", self.api_key))
             .set("Content-Type", "application/json")
             .send_string(&body.to_string())

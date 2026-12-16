@@ -22,10 +22,11 @@ use image::DynamicImage;
 use smol::Timer;
 use vision::{BackendType, InstallState};
 
-use crate::app::{h_flex, v_flex};
+use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
 use crate::mac_perm;
 use crate::ocr_worker::{BaiduCfg, OcrJob, Region};
+use crate::popup::PopupKind;
 use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, drop_placeholder, input_actions, page_header, save_text, segmented, state_tag,
@@ -138,6 +139,20 @@ pub struct OcrPage {
     drag_over: Option<Instant>,
     /// 页脚的临时提示与出现时间。
     hint: Option<(String, Instant)>,
+    /// 根视图，用来点「问 AI」时跳到对话页。
+    shell: Option<WeakEntity<AppShell>>,
+}
+
+/// 把 `x,y,w,h` 这样的文字解析成屏幕区域（调试参数用）。
+fn parse_region(text: &str) -> Option<Region> {
+    let mut numbers = text.split(',').map(|part| part.trim().parse::<i32>().ok());
+    let (x, y, w, h) = (
+        numbers.next()??,
+        numbers.next()??,
+        numbers.next()??,
+        numbers.next()??,
+    );
+    (w > 0 && h > 0).then_some((x, y, w as u32, h as u32))
 }
 
 /// 安装状态的彩色标签。
@@ -207,6 +222,25 @@ impl OcrPage {
             next_id: 0,
             drag_over: None,
             hint: None,
+            shell: None,
+        }
+    }
+
+    pub(crate) fn attach_shell(&mut self, shell: WeakEntity<AppShell>) {
+        self.shell = Some(shell);
+    }
+
+    /// 带着当前的识别文字去「问 AI」：选中的图片条目优先，其次是实时识别的结果。
+    fn ask_ai(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .selected
+            .and_then(|id| self.items.iter().find(|item| item.id == id))
+            .map(|item| item.text.clone())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| self.live.text.clone());
+        let text = (!text.trim().is_empty()).then_some(text);
+        if let Some(shell) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
+            shell.update(cx, |shell, cx| shell.ask_ai(text, cx));
         }
     }
 
@@ -417,6 +451,87 @@ impl OcrPage {
                         }
                     }
                     cx.notify();
+                });
+            })
+            .detach();
+    }
+
+    /// 截图识别：框选一块屏幕，识别一次，结果在选区旁弹出来。
+    /// 托盘菜单和全局快捷键走这条流程，主窗口缩在托盘里时也能用；不碰这个页面的实时识别。
+    pub(crate) fn start_snip(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        popup_focus: bool,
+    ) {
+        if !mac_perm::ensure() {
+            return;
+        }
+        let entity = cx.entity();
+        let jobs = self.jobs.clone();
+        let (backend, baidu) = (self.backend, self.baidu_cfg(cx));
+        tlog("start_snip: 等待选区");
+        window
+            .spawn(cx, async move |cx: &mut AsyncWindowContext| {
+                // 调试用：`MIAOCR_SNIP_REGION=x,y,w,h` 直接给一块区域，不弹选区
+                let debug_region = std::env::var("MIAOCR_SNIP_REGION")
+                    .ok()
+                    .and_then(|text| parse_region(&text));
+                let picked = match debug_region {
+                    Some(region) => Ok(Some(region)),
+                    None => crate::capture::pick_region(cx, &jobs).await,
+                };
+                let (x, y, w, h) = match picked {
+                    Ok(Some(region)) => region,
+                    Ok(None) => {
+                        tlog("start_snip: 用户取消了选区");
+                        return;
+                    }
+                    Err(e) => {
+                        tlog(&format!("start_snip: 选区失败 {e}"));
+                        let _ = cx.update(|_, cx| {
+                            crate::popup::show(
+                                format!("选区失败：{e}"),
+                                PopupKind::Notice,
+                                None,
+                                popup_focus,
+                                cx,
+                            )
+                        });
+                        return;
+                    }
+                };
+                // 等选区蒙层完全关闭，免得把它截进图里
+                Timer::after(Duration::from_millis(150)).await;
+                let (tx, rx) = smol::channel::bounded::<anyhow::Result<String>>(1);
+                if jobs
+                    .send(OcrJob::Region {
+                        x,
+                        y,
+                        w,
+                        h,
+                        backend,
+                        baidu,
+                        resp: tx,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("OCR 工作线程已退出")));
+                let _ = cx.update_entity(&entity, |_: &mut Self, cx: &mut Context<Self>| {
+                    let (text, kind) = match result {
+                        Ok(text) if text.trim().is_empty() => {
+                            ("这块区域里没有识别到文字".to_string(), PopupKind::Notice)
+                        }
+                        Ok(text) => (text, PopupKind::Text),
+                        Err(e) => (format!("识别失败：{e}"), PopupKind::Notice),
+                    };
+                    tlog(&format!("start_snip: {kind:?}，{} 字", text.chars().count()));
+                    crate::popup::show(text, kind, Some((x, y, w, h)), popup_focus, cx);
                 });
             })
             .detach();
@@ -1387,10 +1502,31 @@ impl Render for OcrPage {
         self.sync_modelhub();
         self.ensure_backend(window, cx);
 
+        let has_text = self
+            .selected
+            .and_then(|id| self.items.iter().find(|item| item.id == id))
+            .map(|item| !item.text.trim().is_empty())
+            .unwrap_or(!self.live.text.trim().is_empty());
         let header = page_header(
             "文字识别",
             "框选屏幕区域持续识别，或把图片拖进来批量识别",
-            self.render_engine_picker(cx),
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("ocr-ask-ai")
+                        .outline()
+                        .compact()
+                        .icon(IconName::Sparkles)
+                        .label("问 AI")
+                        .tooltip(if has_text {
+                            "带着识别到的文字去对话"
+                        } else {
+                            "去对话"
+                        })
+                        .on_click(cx.listener(|this, _ev, _w, cx| this.ask_ai(cx))),
+                )
+                .child(self.render_engine_picker(cx))
+                .into_any_element(),
             cx,
         );
         let input = self.render_input(cx);

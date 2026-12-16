@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::group_box::GroupBox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -13,6 +14,7 @@ use gpui_kit::*;
 use crate::app::{h_flex, v_flex};
 use crate::logging::tlog;
 use crate::settings::{AgentConfig, AppSettings, ThemeSetting};
+use crate::tray;
 use crate::workbench::{page_header, threads_stepper};
 
 pub struct SettingsPage {
@@ -239,6 +241,90 @@ impl SettingsPage {
             .into_any_element()
     }
 
+    fn set_close_to_tray(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, _| {
+            s.close_to_tray = value;
+            s.save();
+        });
+        cx.notify();
+    }
+
+    /// 调试日志的总开关：设置里记一份（下次启动还生效），当前这次运行立刻生效。
+    fn set_debug_log(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, _| {
+            s.debug_log = value;
+            s.save();
+        });
+        // 日志里留一行开关的痕迹：关的那一行要在关之前写，开的那一行要在开之后写。
+        if value {
+            crate::logging::set_enabled(true);
+        }
+        crate::logging::tlog(if value { "调试日志已打开" } else { "调试日志已关闭" });
+        crate::logging::set_enabled(value);
+        cx.notify();
+    }
+
+    fn set_hotkey(&mut self, value: String, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, _| {
+            s.hotkey = value;
+            s.save();
+        });
+        cx.notify();
+    }
+
+    /// 截图识别的全局快捷键：下拉里选预设。托盘没起来时说明一句。
+    fn tray_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let current = self.settings.read(cx).hotkey.clone();
+        let shown = tray::HOTKEY_OPTIONS
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map(|(_, label)| label.to_string())
+            .unwrap_or_else(|| current.clone());
+        let entity = cx.entity();
+        let button = Button::new("settings-hotkey")
+            .outline()
+            .compact()
+            .disabled(!tray::running())
+            .label(format!("{shown}  ▾"))
+            .dropdown_menu(move |menu, _window, _cx| {
+                let mut menu = menu;
+                for (value, label) in tray::HOTKEY_OPTIONS {
+                    let e = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(*label)
+                            .checked(*value == current)
+                            .on_click(move |_ev, _window, cx| {
+                                e.update(cx, |this: &mut SettingsPage, cx| {
+                                    this.set_hotkey(value.to_string(), cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let note = if tray::running() {
+            "在任何程序里按下都会框选屏幕，识别结果贴着选区弹出来"
+        } else {
+            "托盘没有启动（--no-tray，或这个平台暂不支持），快捷键不生效"
+        };
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap_3()
+            .py_1()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().text_color(theme.foreground).child("截图识别快捷键"))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(note)),
+            )
+            .child(button)
+            .into_any_element()
+    }
+
     fn check_row(&self, label: &'static str, on: bool, which: u8, cx: &mut Context<Self>) -> AnyElement {
         Checkbox::new(("settings-baidu-flag", which as usize))
             .label(label)
@@ -276,9 +362,17 @@ impl Render for SettingsPage {
         let baidu_use_orientation = settings.baidu_use_orientation;
         let baidu_use_unwarping = settings.baidu_use_unwarping;
         let baidu_use_chart = settings.baidu_use_chart;
+        let close_to_tray = settings.close_to_tray;
         let version = env!("CARGO_PKG_VERSION");
         let data_dir = crate::settings::data_dir();
-        let log_path = crate::logging::log_file_path();
+        // 复选框显示的是实际生效的状态（启动参数、环境变量也能打开日志），不是设置文件里的值
+        let log_on = crate::logging::enabled();
+        // log_file_path() 会顺手把日志文件建出来，关着的时候别碰磁盘
+        let log_path = if log_on {
+            crate::logging::log_file_path()
+        } else {
+            data_dir.join("run.log")
+        };
 
         let general = GroupBox::new()
             .title("通用")
@@ -326,6 +420,15 @@ impl Render for SettingsPage {
                                 this.pick_output_dir(window, cx)
                             })),
                     ),
+            )
+            .child(self.tray_row(cx))
+            .child(
+                Checkbox::new(("settings-tray", 0usize))
+                    .label("关闭窗口时缩到托盘（程序继续运行，右键托盘图标可以退出）")
+                    .checked(close_to_tray)
+                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                        this.set_close_to_tray(*checked, cx)
+                    })),
             );
 
         let ocr = GroupBox::new()
@@ -396,16 +499,20 @@ impl Render for SettingsPage {
                                 }),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("运行日志：{}", log_path.display())),
-                        )
-                        .child(
+                .child({
+                    let log_text = if log_on {
+                        format!("运行日志：{}", log_path.display())
+                    } else {
+                        format!("运行日志：未开启，打开后写到 {}", log_path.display())
+                    };
+                    let mut row = h_flex().gap_2().child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(log_text),
+                    );
+                    if log_on {
+                        row = row.child(
                             Button::new("settings-open-log")
                                 .ghost()
                                 .compact()
@@ -413,8 +520,17 @@ impl Render for SettingsPage {
                                 .on_click(move |_ev, _w, cx| {
                                     crate::images::reveal_path(&log_path, cx)
                                 }),
-                        ),
-                ),
+                        );
+                    }
+                    row.child(
+                        Checkbox::new(("settings-debug-log", 0usize))
+                            .label("记录调试日志")
+                            .checked(log_on)
+                            .on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                                this.set_debug_log(*checked, cx)
+                            })),
+                    )
+                }),
         );
 
         div()

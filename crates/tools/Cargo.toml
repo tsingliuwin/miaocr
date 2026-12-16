@@ -5,7 +5,11 @@ edition = "2021"
 
 [dependencies]
 agent = { path = "../agent" }
+# 把应用注册表里的每个应用包装成模型可调用的工具
+apps = { path = "../apps" }
 arboard = "3"
+# 应用工具的音频输入要解码文件
+audio = { path = "../audio" }
 enigo = "0.5"
 image = "0.25"
 screenshots = "0.8"

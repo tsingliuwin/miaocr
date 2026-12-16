@@ -11,23 +11,29 @@ pub mod io;
 pub mod meta;
 
 pub mod asr;
+pub mod caption;
 mod clip;
 mod formula;
+mod idphoto;
 mod matting;
 mod ocr;
 mod superres;
 mod table;
 mod tagging;
+pub mod translate;
 pub mod tts;
+
+pub use caption::CaptionLine;
 
 pub use io::{
     cancelled, is_cancelled, AppError, AudioPayload, CancelToken, Cancelled, ImagePayload, Input,
-    NoProgress, Output, Progress,
+    FnProgress, NoProgress, Output, Progress,
 };
 pub use meta::{
     param_bool, param_f32, param_str, AppId, AppMeta, Category, Executor, InputKind, OutputKind,
     ParamDef, ParamSchema, Params,
 };
+pub use translate::{llm_config, set_llm_config, LlmConfig};
 
 /// 一个可被界面调用、也可被 Agent 当作工具调用的能力。
 pub trait App: Send + Sync {
@@ -62,6 +68,9 @@ fn build_registry() -> Vec<Box<dyn App>> {
         Box::new(table::TableApp),
         Box::new(asr::AsrApp),
         Box::new(tts::TtsApp),
+        Box::new(translate::TranslateApp),
+        Box::new(idphoto::IdPhotoApp),
+        Box::new(caption::CaptionApp),
     ]
 }
 
@@ -160,6 +169,12 @@ mod tests {
         assert!(for_input(InputKind::Image)
             .iter()
             .any(|a| a.meta().id == "ocr"));
+        // 组合应用登记在侧栏的「组合应用」一组里
+        let composite: Vec<_> = by_category(Category::Composite)
+            .iter()
+            .map(|a| a.meta().id)
+            .collect();
+        assert_eq!(composite, vec!["snap-translate", "idphoto", "live-caption"]);
     }
 
     /// 有「模型选择」参数的应用，缺哪个模型包只取决于当前选的是哪个模型。

@@ -8,16 +8,23 @@
 //! miaocr-audio-engine asr <模型目录> <音频.wav> [--lang auto] [--threads N] [--no-itn]
 //! miaocr-audio-engine vad <silero_vad.onnx> <音频.wav>
 //! miaocr-audio-engine tts <模型目录> <输出.wav> <文本> [--sid N] [--speed F]
+//! miaocr-audio-engine stream <模型目录> <silero_vad.onnx> <音频.wav> [--threads N]
 //! ```
+//!
+//! `stream` 把一段 16 kHz 的波形按 0.16 秒一块喂给流式识别，边喂边打印，
+//! 用来在没有麦克风的时候验证实时字幕那条链路。
 
 mod engine;
+mod live;
 mod protocol;
 
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use sherpa_onnx::{GenerationConfig, OfflineRecognizer, OfflineTts, VoiceActivityDetector, Wave};
+use sherpa_onnx::{
+    GenerationConfig, OfflineRecognizer, OfflineTts, OnlineRecognizer, VoiceActivityDetector, Wave,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +36,7 @@ fn main() {
             "asr" => cmd_asr(&args[1..]),
             "vad" => cmd_vad(&args[1..]),
             "tts" => cmd_tts(&args[1..]),
+            "stream" => cmd_stream(&args[1..]),
             other => Err(anyhow::anyhow!("未知命令：{other}")),
         }
     };
@@ -185,6 +193,51 @@ fn cmd_tts(args: &[String]) -> Result<()> {
         load.as_secs_f64(),
         generate.as_secs_f64(),
         generate.as_secs_f64() / duration.max(0.01)
+    );
+    Ok(())
+}
+
+fn cmd_stream(args: &[String]) -> Result<()> {
+    let (pos, flags) = split_args(args);
+    if pos.len() < 3 {
+        bail!("用法：stream <模型目录> <silero_vad.onnx> <音频.wav> [--threads N]");
+    }
+    let threads: i32 = flag_parse(&flags, "threads", 2)?;
+    let wave = Wave::read(&pos[2]).context("读取 wav 失败（需要单声道 PCM 波形）")?;
+    if wave.sample_rate() != 16000 {
+        bail!("流式识别需要 16 kHz 的音频，收到 {} Hz", wave.sample_rate());
+    }
+
+    let t0 = Instant::now();
+    let recognizer = OnlineRecognizer::create(&engine::zipformer_config(Path::new(&pos[0]), threads)?)
+        .context("创建流式识别器失败")?;
+    let mut session = live::LiveSession::new(&recognizer, Path::new(&pos[1]))?;
+    let load = t0.elapsed();
+
+    // 和实时字幕一样，按 0.16 秒一块喂
+    let chunk = (wave.sample_rate() as usize) * 16 / 100;
+    let t1 = Instant::now();
+    let mut lines = 0;
+    for block in wave.samples().chunks(chunk) {
+        let event = session.push(&recognizer, block);
+        if let Some(text) = &event.final_text {
+            println!("[{:>6.2}s - {:>6.2}s] {}", event.start, event.end, text);
+            lines += 1;
+        }
+    }
+    let last = session.finish(&recognizer);
+    if let Some(text) = &last.final_text {
+        println!("[{:>6.2}s - {:>6.2}s] {}", last.start, last.end, text);
+        lines += 1;
+    }
+    let decode = t1.elapsed();
+    println!(
+        "音频 {:.2}s，{} 句，加载 {:.2}s，识别 {:.2}s（实时率 {:.2}）",
+        seconds(&wave),
+        lines,
+        load.as_secs_f64(),
+        decode.as_secs_f64(),
+        decode.as_secs_f64() / seconds(&wave).max(0.01)
     );
     Ok(())
 }

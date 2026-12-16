@@ -30,6 +30,8 @@ pub enum InputKind {
     ScreenRegion,
     Audio,
     Text,
+    /// 麦克风的实时声音流。只有实时字幕用它；这种应用不能被当成一次性的工具来跑。
+    Microphone,
 }
 
 impl InputKind {
@@ -39,6 +41,7 @@ impl InputKind {
             Self::ScreenRegion => "屏幕选区",
             Self::Audio => "音频",
             Self::Text => "文本",
+            Self::Microphone => "麦克风",
         }
     }
 }

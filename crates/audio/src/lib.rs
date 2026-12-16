@@ -11,6 +11,7 @@ pub mod engine;
 pub mod pcm;
 pub mod playback;
 pub mod resample;
+pub mod stream;
 pub mod tts;
 pub mod wav;
 
@@ -22,4 +23,6 @@ pub use engine::{
 };
 pub use pcm::{Pcm, ASR_SAMPLE_RATE};
 pub use playback::{play, Playback};
+pub use resample::ChunkResampler;
+pub use stream::{LiveEvent, LiveRecognizer, STREAM_PACK, STREAM_SAMPLE_RATE};
 pub use tts::{synthesize, voices, SynthesizeOptions, Voice};

@@ -352,12 +352,22 @@ fn map_entry(key: &str, value: Value) -> Map<String, Value> {
     map
 }
 
+/// 发一个请求并等响应，不盯取消信号：流式识别每块几十毫秒推一次，
+/// 每次都起一个盯取消的线程不划算。排队规则和 [`request`] 一样。
+pub(crate) fn call_direct(method: &str, params: Map<String, Value>) -> Result<Map<String, Value>> {
+    let engine = process()?;
+    let _queued = engine.busy.lock().unwrap_or_else(|e| e.into_inner());
+    let (id, request) = engine.prepare(method, params);
+    engine.write(request)?;
+    engine.wait_for(id, None)
+}
+
 /// 路径转成引擎能吃的字符串：UTF-8 + 正斜杠。
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn encode_samples(samples: &[f32]) -> String {
+pub(crate) fn encode_samples(samples: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(samples.len() * 4);
     for sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());

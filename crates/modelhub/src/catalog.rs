@@ -461,13 +461,14 @@ fn build_catalog() -> Vec<ModelPack> {
         // 官方 sherpa-onnx（含 ONNX Runtime）封成独立进程 miaocr-audio-engine，
         // 由发版工作流打成 zip 上传。压缩包每次构建字节都会变，所以这里不钉哈希：
         // 下载后只校验体积，引擎是否可用由主程序启动时的 ping 来验证。
-        // 版本号要和发版 tag、scripts/build-audio.ps1 打出的文件名一致。
+        // 文件名由 scripts/package.ps1 生成，下面的地址里的 tag 要跟着主程序版本走
+        // （crates/ui/Cargo.toml）；换版本发版时记得一起改。
         PackBuilder::new("engine-audio", "音频引擎 (sherpa-onnx)", Engine, "2.0.4")
             .description("语音识别、语音合成、语音活动检测共用的推理引擎，独立进程运行，自带 ONNX Runtime")
             .license("Apache-2.0")
             .archive(
                 "engine/audio/miaocr-audio-engine-2.0.4-win-x64.zip",
-                9_500_000,
+                9_120_000,
                 6 * 1024 * 1024,
                 "",
                 github_mirrors("https://github.com/tsingliuwin/miaocr/releases/download/v1.2.0/miaocr-audio-engine-2.0.4-win-x64.zip"),
@@ -644,6 +645,41 @@ fn build_catalog() -> Vec<ModelPack> {
                 kokoro_urls("dict/pos_dict/prob_trans.utf8"),
             )
             .build(),
+        // ── 流式识别 ──────────────────────────────────────────────
+        // 中英双语流式 Zipformer：边说边出字，给实时字幕用。
+        // 编码器和连接器用官方量化版（int8，CPU 上快一倍多），解码器只有十几兆，用浮点版。
+        PackBuilder::new("asr-zipformer", "流式中英识别 (Zipformer)", Asr, "2023-02")
+            .description("中英双语流式语音识别，边说边出字，用于实时字幕")
+            .license("Apache-2.0")
+            .file(
+                "asr/zipformer/encoder-epoch-99-avg-1.int8.onnx",
+                181_895_032,
+                170 * 1024 * 1024,
+                "8fa764187a261844f859d7143ebaa563af5d10adfece4c18a8f414c88cba2a9b",
+                zipformer_urls("encoder-epoch-99-avg-1.int8.onnx"),
+            )
+            .file(
+                "asr/zipformer/decoder-epoch-99-avg-1.onnx",
+                13_876_452,
+                13 * 1024 * 1024,
+                "2e3b5ec371f8899ee6acd829fd753ba45772df57a91bdf37cde3136354e7db7d",
+                zipformer_urls("decoder-epoch-99-avg-1.onnx"),
+            )
+            .file(
+                "asr/zipformer/joiner-epoch-99-avg-1.int8.onnx",
+                3_228_404,
+                3 * 1024 * 1024,
+                "1ed689c5ed19dbaa725d9d191bb4822b5f4855a39e1ffd28cbc1f340d25b2ee0",
+                zipformer_urls("joiner-epoch-99-avg-1.int8.onnx"),
+            )
+            .file(
+                "asr/zipformer/tokens.txt",
+                56_317,
+                50 * 1024,
+                "a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3",
+                zipformer_urls("tokens.txt"),
+            )
+            .build(),
         // ── 语音活动检测 ──────────────────────────────────────────
         // Silero VAD：给整段音频找语音起止点，转写时按它切句并生成时间戳。
         // 官方发布件在 GitHub（asr-models），ModelScope 上有哈希一致的转载。
@@ -664,6 +700,20 @@ fn build_catalog() -> Vec<ModelPack> {
             )
             .build(),
     ]
+}
+
+/// 流式 Zipformer 中英模型的下载地址：ModelScope 转载（与官方哈希一致）在前，
+/// 官方 HuggingFace 仓库的镜像在后。
+fn zipformer_urls(file: &str) -> Vec<String> {
+    let mut urls = vec![modelscope(
+        "pkufool/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+        file,
+    )];
+    urls.extend(hf_mirrors(
+        "csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+        file,
+    ));
+    urls
 }
 
 /// Kokoro v1.1 多语模型的下载地址：ModelScope 转载（与官方哈希一致）在前，

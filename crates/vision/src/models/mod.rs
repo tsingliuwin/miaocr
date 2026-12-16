@@ -80,3 +80,111 @@ pub(crate) mod test_support {
         dir
     }
 }
+
+/// GPU（DirectML）和 CPU 跑同一个模型的对比。设置 `MIAOCR_TEST_MODELS=1`、`MIAOCR_TEST_GPU=1`
+/// 和测试图片后才运行，打印两者的耗时和结果的平均差异。
+/// 它会切换全局的推理设备，必须单独跑：`cargo test -p vision gpu_ -- --test-threads=1 --nocapture`。
+#[cfg(test)]
+mod gpu_tests {
+    use super::matting::{remove_background, MattingModel};
+    use super::superres::{upscale, SuperresModel};
+    use crate::models::test_support;
+
+    fn enabled() -> bool {
+        test_support::enabled() && std::env::var_os("MIAOCR_TEST_GPU").is_some()
+    }
+
+    /// 逐像素比较 RGBA，返回平均每个像素差了多少（0 到 255）。
+    fn mean_abs_diff(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
+        assert_eq!(a.dimensions(), b.dimensions());
+        let total: u64 = a
+            .pixels()
+            .zip(b.pixels())
+            .map(|(p, q)| p.0.iter().zip(q.0.iter()).map(|(x, y)| (*x as i64 - *y as i64).unsigned_abs()).sum::<u64>())
+            .sum();
+        total as f64 / (a.width() as f64 * b.height() as f64 * 4.)
+    }
+
+    fn report(name: &str, cpu: std::time::Duration, gpu: std::time::Duration, diff: f64) {
+        let speedup = cpu.as_secs_f64() / gpu.as_secs_f64().max(1e-9);
+        println!(
+            "{name}: CPU {cpu:?}，GPU {gpu:?}（{}），平均每像素差 {diff:.3}",
+            if speedup >= 1.0 { format!("快 {:.2} 倍", speedup) } else { format!("慢 {:.2} 倍", 1.0 / speedup) }
+        );
+    }
+
+    #[test]
+    fn gpu_matting_matches_cpu() {
+        if !enabled() {
+            return;
+        }
+        test_support::init_runtime();
+        let img = test_support::test_image();
+        // 记下原来的设备，测完改回去
+        let previous = infer::device();
+        infer::set_device(infer::Device::Cpu);
+        let started = std::time::Instant::now();
+        let cpu = remove_background(&img, MattingModel::Isnet, &|_, _| {}, &|| false).unwrap();
+        let cpu_time = started.elapsed();
+        match infer::probe_gpu() {
+            Ok(elapsed) => println!("gpu probe: {elapsed:?}"),
+            Err(e) => {
+                println!("GPU 不可用：{e:#}");
+                infer::set_device(previous);
+                return;
+            }
+        }
+        infer::set_device(infer::Device::Gpu);
+        let started = std::time::Instant::now();
+        let gpu = remove_background(&img, MattingModel::Isnet, &|_, _| {}, &|| false);
+        infer::set_device(previous);
+        // 跑不起来是一个结论，不是测试失败：如实报告
+        let Ok(gpu) = gpu else {
+            println!("matting isnet: GPU 跑不了：{:#}", gpu.unwrap_err());
+            return;
+        };
+        let gpu_time = started.elapsed();
+        let diff = mean_abs_diff(&cpu, &gpu);
+        report("matting isnet", cpu_time, gpu_time, diff);
+        let out = test_support::out_dir();
+        gpu.save(out.join("matting-isnet-gpu.png")).unwrap();
+        assert!(diff < 4.0, "GPU 和 CPU 的去背景结果差得太多：{diff}");
+    }
+
+    #[test]
+    fn gpu_superres_matches_cpu() {
+        if !enabled() {
+            return;
+        }
+        test_support::init_runtime();
+        let img = test_support::test_image();
+        let crop = img
+            .resize(1000, 1000, image::imageops::FilterType::Triangle)
+            .crop_imm(20, 30, 400, 340);
+        // 记下原来的设备，测完改回去
+        let previous = infer::device();
+        infer::set_device(infer::Device::Cpu);
+        let started = std::time::Instant::now();
+        let cpu = upscale(&crop, SuperresModel::GeneralX4, &|_, _| {}, &|| false).unwrap();
+        let cpu_time = started.elapsed();
+        if let Err(e) = infer::probe_gpu() {
+            println!("GPU 不可用：{e:#}");
+            infer::set_device(previous);
+            return;
+        }
+        infer::set_device(infer::Device::Gpu);
+        let started = std::time::Instant::now();
+        let gpu = upscale(&crop, SuperresModel::GeneralX4, &|_, _| {}, &|| false);
+        infer::set_device(previous);
+        let Ok(gpu) = gpu else {
+            println!("superres x4: GPU 跑不了：{:#}", gpu.unwrap_err());
+            return;
+        };
+        let gpu_time = started.elapsed();
+        let diff = mean_abs_diff(&cpu.to_rgba8(), &gpu.to_rgba8());
+        report("superres x4", cpu_time, gpu_time, diff);
+        let out = test_support::out_dir();
+        gpu.save(out.join("superres-gpu.png")).unwrap();
+        assert!(diff < 4.0, "GPU 和 CPU 的超分结果差得太多：{diff}");
+    }
+}

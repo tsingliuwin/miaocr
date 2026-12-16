@@ -112,6 +112,53 @@ fn transcribes_a_given_wav() {
     }
 }
 
+/// 流式识别：把一段音频按 0.2 秒一块推给引擎，和实时字幕一样的喂法。
+/// `MIAOCR_TEST_LIVE_EXPECT` 是结果里应包含的文字（流式模型比离线模型弱一点，期望值分开给）。
+#[test]
+fn live_stream_transcribes_in_chunks() {
+    if !enabled() {
+        return;
+    }
+    let Ok(wav) = std::env::var("MIAOCR_TEST_AUDIO_WAV") else {
+        return;
+    };
+    let _turn = take_turn();
+    let expect = std::env::var("MIAOCR_TEST_LIVE_EXPECT").unwrap_or_default();
+    let pcm = audio::decode::decode_file(std::path::Path::new(&wav), &cancel_token())
+        .expect("解码失败")
+        .for_asr();
+    assert_eq!(pcm.sample_rate, audio::STREAM_SAMPLE_RATE);
+
+    let started = std::time::Instant::now();
+    let live = audio::LiveRecognizer::open(2).expect("打开流式识别失败");
+    println!("流式模型加载 {:.2}s", started.elapsed().as_secs_f64());
+    let mut lines = 0;
+    let mut text = String::new();
+    let mut partial = String::new();
+    for chunk in pcm.samples.chunks(audio::STREAM_SAMPLE_RATE as usize / 5) {
+        let event = live.push(chunk).expect("推送失败");
+        if let Some(line) = event.final_text {
+            println!("  [{:.2} - {:.2}] {line}", event.start, event.end);
+            text.push_str(&line);
+            lines += 1;
+            assert!(event.end >= event.start);
+        } else if !event.partial.is_empty() {
+            partial = event.partial;
+        }
+    }
+    let last = live.close().expect("关闭失败");
+    if let Some(line) = last.final_text {
+        text.push_str(&line);
+        lines += 1;
+    }
+    println!("流式识别 {lines} 句，中间结果示例：{partial}；全文：{text}");
+    assert!(lines > 0, "没有断出任何句子");
+    assert!(!partial.is_empty(), "没有收到中间结果");
+    if !expect.is_empty() {
+        assert!(text.contains(&expect), "{text} 不包含 {expect}");
+    }
+}
+
 /// 解码各种常见格式：`MIAOCR_TEST_AUDIO_DIR` 指定的目录里放 `zh.<ext>`，
 /// 时长和采样率应与 `zh.wav` 一致。没有设这个变量就跳过。
 #[test]

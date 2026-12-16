@@ -23,6 +23,9 @@ pub(crate) use audio::{
 };
 
 /// 页面顶部的标题行：左边是标题和说明，右边放这个页面的主要操作。
+///
+/// 宽度不够时先让左边的说明折行，右边（状态标签、按钮）保持完整；左边要被挤到 300px 以下时，
+/// 右边整块换到下一行靠右，说明拿回整行宽度。
 pub(crate) fn page_header(
     title: &str,
     description: &str,
@@ -32,11 +35,14 @@ pub(crate) fn page_header(
     let theme = cx.theme();
     h_flex()
         .w_full()
-        .justify_between()
+        .flex_wrap()
+        .justify_end()
         .gap_3()
         .child(
             v_flex()
                 .min_w_0()
+                .flex_grow_1()
+                .flex_basis(px(300.))
                 .gap_0p5()
                 .child(div().text_lg().text_color(theme.foreground).child(title.to_string()))
                 .child(
@@ -46,7 +52,7 @@ pub(crate) fn page_header(
                         .child(description.to_string()),
                 ),
         )
-        .child(right)
+        .child(div().flex_none().child(right))
         .into_any_element()
 }
 

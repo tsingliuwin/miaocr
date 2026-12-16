@@ -28,25 +28,35 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 ├── crates/modelhub        模型包：清单 catalog + 下载管理 + 状态仓库 Store（无 UI 依赖）
 ├── crates/infer           推理底座：ort 初始化、SessionCache（LRU）、张量 / 图像工具
 ├── crates/apps            应用注册表：AppMeta + App::run + Input / Output / Progress / CancelToken
+│   ├── src/{ocr,matting,superres,tagging,clip,formula,table,asr,tts}.rs   基础工具，一个文件一个应用
+│   └── src/translate.rs    截图翻译朗读（OCR → 大模型翻译 → 语音合成，三步各是一个函数）
+│       src/idphoto.rs      证件照（抠图 → 按人像位置裁切 → 换底色 → 排到相纸）
+│       src/caption.rs      实时字幕（只登记元信息和字幕导出；它要持续听麦克风，工作在界面页里做）
 ├── crates/vision          眼睛：8 引擎 OCR + 检测 + 安装 + 屏幕截图 + 视觉模型（对 UI 框架零依赖）
 │   ├── src/{lib,preprocess,tesseract,json_engine,engines,native,region,detect,install}.rs
 │   └── src/models/        跑在 ort 上的视觉模型：matting 去背景、superres 超分、tagging 打标、
 │                          clip 图片分类、formula 公式识别、table 表格识别
 ├── crates/audio            耳朵和嘴：PCM、解码（wav / mp3 / flac / ogg / m4a）、重采样、录音与播放（cpal），
 │   │                      以及对音频引擎子进程的客户端（engine.rs）；对 UI 框架零依赖
+│   ├── src/stream.rs      流式识别客户端 LiveRecognizer（stream_open / push / close）
 │   └── tests/engine.rs    需要真实引擎和模型的集成测试（默认跳过）
 ├── crates/audio-engine   音频引擎子进程 miaocr-audio-engine：官方 sherpa-onnx crate 的薄封装。
 │                          不在 workspace 里（自带 Cargo.lock），用 scripts/build-audio.ps1 单独构建
+│   └── src/live.rs        流式识别会话：VAD + 端点检测一起断句，给实时字幕用
 ├── crates/tools           手：Agent 工具（复用 vision + 系统原语）
+│   └── src/app_tools.rs   把应用注册表里的每个应用包装成 app_<id> 工具（schema 取自 AppMeta）
 ├── crates/agent           脑：系统提示词组装 + Agent 循环 + 工具注册表/守卫
 ├── crates/llm             模型接缝：OpenAI/DeepSeek 兼容 + function calling + Mock
 ├── crates/ui              界面（唯一可执行入口，crate 名 miaocr-ui，产物 miaocr.exe）
 │   ├── main.rs            启动：日志钩子、运行时初始化、开窗、启动参数
 │   ├── app.rs             根视图 AppShell：标题栏 + 侧栏 + 路由 + 状态条
 │   ├── pages/{ocr,asr,tts,tool}.rs  文字识别 / 语音识别 / 语音合成专页，其余应用共用通用工作台
+│   ├── pages/chat.rs      「问 AI」对话页；pages/compose/{translate,live}.rs  截图翻译朗读 / 实时字幕
+│   ├── agent_bridge.rs    问 AI 的界面桥：系统提示词快照、一轮对话的执行与事件（TurnObserver）
 │   ├── {home,models_page,settings_page}.rs  首页 / 模型管理 / 设置
 │   ├── {worker,ocr_worker}.rs  通用后台执行 / 常驻 OCR 线程
 │   ├── {capture,region_picker,overlay}.rs  框选与截屏
+│   ├── {tray,popup}.rs    托盘图标 + 全局快捷键（独立线程）、截图识别结果浮窗（独立窗口）
 │   └── workbench/         页面共用小部件
 ├── 3rd_party/{ocr-rs,oar-ocr}   内置 MNN / ONNX 推理引擎（第三方源码）
 ├── docs/                  方案 + 系统提示词 + 本文件
@@ -59,9 +69,9 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 ui ──► apps ──► vision ──► modelhub
  │       │  \
  │       │   └──────► audio ──► modelhub    （audio 运行时拉起 audio-engine 子进程）
- │       └──────► modelhub
+ │       └──────► llm                       （截图翻译朗读要调大模型）
  ├──► infer、modelhub、vision、audio
- └──► tools ──► agent ──► llm      （tools ──► vision）
+ └──► tools ──► agent ──► llm      （tools ──► vision、apps、audio）
 ```
 
 `audio-engine` 是独立 crate，只依赖 `sherpa-onnx`，和 workspace 互不链接：它自己带一份
@@ -111,6 +121,7 @@ ONNX Runtime，所以不会和静态链接进 `miaocr.exe` 的那份冲突。
 |---|---|---|---|
 | 语音识别 | SenseVoice-small（int8） | 16 kHz 单声道 f32；先 Silero VAD 切句，逐句识别后拼起来 | 语言 auto / zh / en / ja / ko / yue；数字规整（ITN）可关；返回的 `lang` 是 `<|zh|>` 这样的原始标记，要清洗 |
 | 语音活动检测 | Silero VAD v4 | 512 点窗 | `VadModelConfig` 的字段**默认全是 0**，阈值、最短静音等都要显式设置 |
+| 流式识别 | 中英双语 Zipformer（int8 编码器 + 连接器，浮点解码器） | 16 kHz 单声道 f32，一小块一小块喂；每块返回「说到目前为止的字」和断句时的最终结果 | 只支持中英文，不带标点，比离线的 SenseVoice 弱一点（同一句话「开饭时间」它听成「开放时间」）；断句靠 VAD 和识别器自带的端点检测（停顿 0.8 s）谁先到按谁 |
 | 语音合成 | Kokoro v1.1 多语 | 文本；`sid` 选说话人（共 103 个：3 英语女声、55 中文女声、45 中文男声）；输出 24 kHz | 需要 lexicon-us-en / zh / gb-en、`dict/`（jieba）和数字 / 电话 / 日期 fst；sherpa 2.x 不需要 espeak-ng-data；英语音色读不了中文 |
 
 踩过的坑：
@@ -128,19 +139,32 @@ ONNX Runtime，所以不会和静态链接进 `miaocr.exe` 的那份冲突。
 - symphonia 0.6 的 `aac` / `isomp4` 不是默认特性，m4a 要在 `Cargo.toml` 里显式开；裸的 .aac（ADTS）、
   opus、wma 解不了。
 - cpal 的 `Stream` 不是 `Send`：录音和播放各占一条专用线程，线程里建流、退出时销毁。
+- **流式识别的两个断句信号会错位**：识别器的端点检测有时比 VAD 先断句（停顿里有呼吸声时 VAD 不认），
+  VAD 随后交出来的语音段是从上一句里开始的。引擎记着上次断句的位置，起点早于它的段不能算作新一句的起点，
+  否则后一句的时间戳会错到前一句头上。断句后 VAD 又立刻交出一个空段时不要发空句子。
+- **流式识别在噪声里会「幻听」**：VAD 没听到语音时识别器攒下的字一律丢弃；2.5 秒没人说话就把识别器复位。
+- **流式识别要小块喂**：界面每攒 0.2 s 送一次，并按 0.16 s 切开（和 VAD 的块一致）；模型加载期间攒下的
+  声音也是这样一块块补送，时间戳才准。麦克风是 44.1k / 48k 时用 `ChunkResampler` 边收边重采样
+  （结果和整段一次算的一样，有测试）。
 
 引擎协议（`crates/audio-engine/src/protocol.rs`，一行一个 JSON）：
 
 | 方向 | 内容 |
 |---|---|
 | 请求 | `{"id":N,"method":<ping\|load_asr\|transcribe\|load_tts\|synthesize\|unload\|cancel>,"target":<要取消的 id>,…}` |
+| 流式 | `{"method":"stream_open","model_dir":…,"vad_model":…,"threads":N}` 新建一路；`{"method":"stream_push","samples":"<base64 f32>"}` 喂一块 16 kHz 采样；`{"method":"stream_close"}` 收尾 |
 | 响应 | `{"id":N,"ok":true,…}` / `{"id":N,"ok":false,"error":"…"}` / 取消时 `{"id":N,"ok":true,"cancelled":true}` |
 | 事件 | `{"event":"progress","id":N,"progress":0..1}` |
 
 `transcribe` 的参数：`model_dir`、`vad_model`、`language`、`itn`、`threads`、`vad`、`sample_rate`（必须是 16000）、
 `samples`（base64 编码的小端 f32）；返回 `text`、`lang`、`duration`、`elapsed`、`segments:[{start,end,text}]`。
 `synthesize` 的参数：`model_dir`、`sid`、`speed`、`threads`、`text`；返回 `sample_rate`、`samples`、`duration`、`elapsed`。
+`stream_push` / `stream_close` 返回 `partial`（当前这句说到目前为止的字）、`final`（断句时的最终文字，否则 null）、
+`start` / `end`（秒，从打开这一路算起）。同一时间只有一路流，再 `stream_open` 就换掉前一路；`unload` 也会把它清掉。
 模型按「目录 + 选项 + 线程数」缓存；主程序关掉 stdin 引擎就自己退出。
+
+流式识别本机实测（Release 引擎，2 线程）：int8 模型加载 1.7 秒，实时率约 0.07（5.6 秒音频识别 0.4 秒）。
+命令行单测：`miaocr-audio-engine stream <zipformer 目录> <silero_vad.onnx> <16 kHz 的 wav> [--threads N]`。
 
 本机实测（Release 引擎，4 线程）：识别约 0.05 倍实时（5.6 秒音频解码 0.27 秒，首次加载 1.7 秒）；
 合成实时率约 0.7（20 秒音频合成 14 秒，首次加载 3.2 秒）。Debug 引擎慢一倍（加载 11 秒、实时率 1.37），
@@ -160,7 +184,8 @@ ONNX Runtime，所以不会和静态链接进 `miaocr.exe` 的那份冲突。
 | 音频 | `audio` + `audio-engine` 子进程 | 识别 / 合成 / VAD 跑在 sherpa-onnx 里；解码、重采样、录音、播放留在主程序 |
 | 界面 | `ui::pages::tool::ToolPage` | 按 `AppMeta` 生成输入区、参数控件、结果区；图片进去自动排队处理 |
 | 界面（音频） | `ui::pages::asr::AsrPage`、`ui::pages::tts::TtsPage` | 参数和模型包同样取自 `AppMeta`；输入是音频文件、麦克风或文字 |
-| Agent | `agent::Tool`（规划中） | schema 取自 `AppMeta`，让 LLM 也能调用每个应用 |
+| 界面（组合应用） | `ui::pages::compose::translate::TranslatePage`、`compose::live::LiveCaptionPage` | 按步骤显示中间结果（识别 → 翻译 → 朗读）；实时字幕页自己管录音和流式识别线程 |
+| Agent | `tools::AppToolAdapter`（`app_<id>`） | schema 取自 `AppMeta`；图片 / 区域 / 文字 / 音频作为输入，产出的图片和音频落到结果目录 |
 
 ### 已登记的模型包
 
@@ -182,6 +207,7 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 | `engine-audio` | 音频引擎：miaocr-audio-engine.exe + sherpa-onnx / onnxruntime DLL（zip 包，下载后自动解压） | 约 9 MB | Apache-2.0 |
 | `asr-sensevoice` | SenseVoice-small（int8）+ tokens | 229 MB | Apache-2.0 |
 | `vad-silero` | Silero VAD v4 | 0.6 MB | MIT |
+| `asr-zipformer` | 流式中英识别 Zipformer：int8 编码器、浮点解码器、int8 连接器、tokens | 199 MB | Apache-2.0 |
 | `tts-kokoro` | Kokoro v1.1 多语：模型、103 个音色、词典、jieba 分词、数字 / 日期 fst | 约 400 MB | Apache-2.0 |
 
 ### UI 层用的 gpui-kit 组件
@@ -193,7 +219,11 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 | 分组与卡片 | `GroupBox`、自绘 `card()`（`workbench`） |
 | 输入 | `Input` / `InputState`、`Textarea` / `TextareaState`（多行，`TextareaState::new(window, cx)`）、`Slider` / `SliderState`、`Switch`、`Button::dropdown_menu` |
 | 自绘 | `canvas`（波形、录音电平条） |
+| 页头 | 自绘 `page_header`（`workbench`）：左边标题 + 说明（弹性基准 300px、可增长），右边操作区不收缩。放不下时说明先折行，再放不下右边整块换到下一行靠右。gpui 没有 auto margin，靠「左边可增长 + `justify_end`」实现 |
 | 勾选项 | `Checkbox` |
+| 对话 | `Message` + `MessageAlignment`、`Bubble`（`BubbleVariant`：Filled / Secondary / Muted / Outline…） |
+| 多行输入 | `TextareaState::new(window, cx)`：`submit_on_enter(true)` 后回车只发 `InputEvent::PressEnter { shift, .. }` |
+| 独立小窗口 | `WindowKind::PopUp`（无边框）+ `track_focus` + `on_key_down`（结果浮窗按 Esc 关闭） |
 | 状态标签 | `Tag`（success / warning / info / danger / secondary） |
 | 进度 | `Progress` |
 | 空状态 | `Empty` + `EmptyHeader/Media/Title/Description` |
@@ -264,10 +294,69 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 
 引擎和模型没就绪时，页面顶上给出提示条和下载按钮；下载完成后自动开始排队的条目。
 
-### 「问 AI」——UI 暂时下线（2026-11）
+### 实时字幕（`pages/compose/live.rs`）
 
-后端链路整体保留在 `crates/{agent, llm, tools}` 与 `ui/agent_bridge.rs`（标记 `allow(dead_code)`），
-配置读写已迁到 `ui/settings.rs`。恢复界面 + 把应用注册成 Agent 工具在后续里程碑。
+```
+点「开始聆听」→ 后台打开麦克风（Recorder）
+  → 这页自己的线程：打开流式识别（引擎 stream_open，第一次 1～2 秒）
+  → 每 60 ms 取新录音 → ChunkResampler 重采样到 16 kHz → 攒够 0.2 s 就按 0.16 s 一块 stream_push
+  → CaptionEvent（中间结果 / 一句话 / 电平）经 std mpsc 回到界面，页面每 60 ms 轮询
+  → 字幕区一句一行（时间 + 文字），最后一条是说到目前为止的字；复制、导出 TXT / SRT
+停止：共享的 AtomicBool；线程把剩下的声音送完、stream_close 拿到最后半句再退出，麦克风随 Recorder 一起放开。
+```
+
+调试：`MIAOCR_LIVE_WAV=<音频文件>` 时不动麦克风，把文件按实时速度回放给识别线程。
+
+### 截图翻译朗读（`pages/compose/translate.rs`）
+
+三步各自可以重做：换了目标语言从第一步重来，换了音色只重做第三步。三个步骤函数在 `apps::translate`
+（`recognize` / `translate` / `speak`），`App::run` 把它们串起来给 Agent 工具用。
+大模型接口配置由界面用 `apps::set_llm_config` 写进去（启动时和设置改动后各同步一次）；
+接口地址以 `mock://` 开头是不联网的模拟接口（`MIAOCR_LLM_MOCK=1`），模拟翻译只在原文前加一行说明。
+
+### 「问 AI」（`pages/chat.rs` + `agent_bridge.rs`）
+
+```
+输入框（Enter 发送，Shift+Enter 换行）
+  → 线程里 agent_bridge::chat_turn：系统提示词 = 人设 + 工具列表 + 当前运行环境（引擎、模型、时间）
+  → Agent 循环（agent::run_turn_observed）：每调一个工具、每拿到一个结果都通过 TurnObserver 发事件
+  → ChatEvent::ToolCall / ToolResult / Finished 经 smol 通道回到界面 → 对话气泡、工具行（调用中 / 完成 / 失败）
+停止：cancel 标志，观察者在每次请求和每个工具前检查；旧一轮的迟到事件按轮次编号丢弃。
+```
+
+工具：原来的 10 个 + 应用注册表里每个能「一次输入一次输出」的应用（`app_ocr`、`app_matting`、`app_tts`、
+`app_snap_translate`…；要持续听麦克风的实时字幕不算）。结果目录由设置里的「结果保存目录」决定。
+
+### 快捷捕获：托盘 → 全局快捷键 → 结果浮窗
+
+```
+tray.rs：独立线程里一个看不见的窗口，Shell_NotifyIconW 放图标、RegisterHotKey 注册快捷键
+  → 左键点图标 / 菜单「显示主窗口」/ 菜单「截图识别」/ 快捷键 / 菜单「退出」
+  → 写进全局动作队列；AppShell 每 300 ms 轮询取走
+  → 显示：win_top::refresh_hover（补悬停状态）→ window.refresh → win_top::cloak（先不让 DWM 合成）
+    → win_top::unhide → window.activate_window() → 下一帧提交后 win_top::cloak 撤销
+  → 截图识别：OcrPage::start_snip → 框选 → OcrJob::Region 识别一次 → popup::show
+  → 退出：tray::stop() + cx.shutdown() + cx.quit()
+```
+
+- 点标题栏的关闭走 `window.on_window_should_close`：设置里「关闭窗口时缩到托盘」开着且托盘在，就用 `win_top::hide`
+  （Win32 `ShowWindow(SW_HIDE)`）把窗口藏起来——屏幕上和任务栏上都不留——并发一个气泡提示；否则真的关。
+  gpui 在 Windows 上只有最小化（任务栏上还占着一个位置，`App::hide()` 是空实现），没有隐藏窗口的接口。
+  显示回来时接着 `win_top::refresh_hover`：按鼠标的真实位置给 gpui 补派发一次鼠标移动。gpui 给每个元素
+  缓存的「鼠标是否悬停」只在鼠标移动事件里更新，窗口藏着的时候一个都收不到；不补的话，点关闭按钮藏窗口
+  （鼠标正停在按钮上）再恢复，第一帧里关闭按钮按悬停色（近白）画图标、却没有悬停背景，X 在浅色标题栏上看不见，
+  要等鼠标动一下才回来。
+  显示之前还要先 `win_top::cloak`（DWM 的 `DWMWA_CLOAK`）：交换链里留着藏之前的最后一帧，窗口一显示 DWM 先把它
+  合成出来——红色的关闭按钮闪一下，下一帧才换掉。cloak 让窗口照常绘制、能激活，只是不合成到屏幕；等新的一帧
+  提交了（两次 `on_next_frame`）再撤掉，屏幕上出现的第一帧就是新的。回调必须在显示之后注册，原因见 `AGENTS.md`。
+  托盘和快捷键的线程与界面线程之间只有「共享状态 + 轮询」。
+  托盘和这一整套「藏起来 / 显示回来」都是自研的过渡实现：gpui-kit、gpui-component 目前都没有这些能力。
+  以后组件提供了就换成组件，把 `tray.rs` / `win_top.rs` 里对应的部分删掉，在那之前不在自研实现上加新功能。
+- 结果浮窗（`popup.rs`）是独立的 `WindowKind::PopUp` 窗口：贴着选区放（下面放不下放上面），同一时间只留一个；
+  复制、问 AI（叫回主窗口并带上文字）、Esc 关闭。选区坐标是物理像素，窗口位置要逻辑像素，
+  中间按 `platform::monitor_of` 查到的显示器缩放换算。
+- 快捷键在设置页下拉里选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
+  被别的程序占用时状态条右侧会提示。
 
 关键点：
 - **模型可见 ⟺ 可追溯**：工具 schema 与系统提示词「工具指导 section」由 `ToolRegistry::add_to_prompt` 同源生成。
@@ -281,13 +370,15 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 - **动态上下文快照**：`render_context_snapshot` 输出 `Current runtime context...` 开头句，作为 user-role 快照与 system 分离，可抑制。
 - **complete section**：标记 `complete` 的 section 成为完整提示词，抑制其余。
 
-## 5. 工具集（crates/tools，10 个）
+## 5. 工具集（crates/tools，10 个通用工具 + 每个应用一个）
 
 `ocr_read`、`clipboard_read`、`clipboard_write`、`screenshot`、`file_read`、`file_write`、`mouse_click`、`keyboard_type`、`scroll`、`web_fetch`。
 
 - 屏幕操作（`mouse_click`/`keyboard_type`/`scroll`）用 `enigo 0.5`。
 - 剪贴板用 `arboard 3`。
 - 截图/OCR/下载复用 `vision` 与系统 `curl`。
+- `app_<id>` 工具（`tools/src/app_tools.rs`）由应用注册表生成：schema = 应用的参数 + `image_path` / `region` / `text` /
+  `audio_path`；返回文字（超过 4000 字截断），产出的图片、音频存到结果目录并把路径告诉模型。
 
 ## 6. 构建与运行
 
@@ -296,7 +387,8 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 .\scripts\build.ps1 -Check                           # 仅类型检查（产物和 build 不通用，会把 MNN 从头再编一遍，一般别用）
 .\scripts\build.ps1 -Test -Extra modelhub,infer,apps,vision   # 单测
 .\scripts\build-audio.ps1                           # 音频引擎（独立 crate，默认 Release，放到 target\debug；首次会下载 sherpa-onnx 预编译库）
-.\scripts\package.ps1                                # 发布打包
+.\scripts\build-audio.ps1 -Dest release             # 打包用：引擎放到 target\release
+.\scripts\package.ps1                               # 发布打包：release 构建 + 音频引擎 + dist\ 里的散装文件和两个 zip（见下面「打包与发版」）
 
 # 等价手动命令
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
@@ -308,6 +400,12 @@ cargo run -p miaocr-ui
 #                 superres、tagging、classify、formula、table、asr、tts），配合截图逐页检查
 #   --open <文件> 启动后把文件交给能处理它的页面（图片 → 文字识别，音频 → 语音识别，.txt / .md → 语音合成；可重复）
 #   --probe       启动 1 秒后进入选区，结束即退出，用来单独验证选区覆盖层
+#   --page chat   打开「问 AI」；--page 的应用 id 还可以是 snap-translate、idphoto、live-caption
+#   --no-focus    窗口照常打开但不抢前台焦点（后台启动、脚本验证时用）
+#   --no-tray     不启动托盘和全局快捷键（调试脚本用，免得抢走用户自己那份程序的快捷键）
+#   --popup <文字>  启动后弹一个显示这段文字的结果浮窗（验证浮窗用）
+#   --snip        启动后直接走一遍截图识别；配合环境变量 MIAOCR_SNIP_REGION=x,y,w,h（物理像素）就不弹选区
+#   --log         打开调试日志（默认不记日志），写到 ~/.miaocr/run.log
 ```
 
 需要真实模型的测试默认跳过。设置 `MIAOCR_TEST_MODELS=1` 并指定素材后才会跑：
@@ -331,11 +429,50 @@ $env:MIAOCR_TEST_AUDIO_DIR = "<放着 zh.mp3 / zh.flac / zh.ogg / zh.m4a 的目�
 .\scripts\build.ps1 -Test -Extra audio -Only
 ```
 
+其它调试用的环境变量：`MIAOCR_LLM_MOCK=1`（问 AI 和翻译走不联网的模拟接口，不需要 API Key）、
+`MIAOCR_LIVE_WAV=<音频>`（实时字幕页不碰麦克风，按实时速度回放这个文件）。
+音频测试里流式识别的期望值单独给：`MIAOCR_TEST_LIVE_EXPECT=<应包含的文字>`。
+推理设备：`MIAOCR_DEVICE=gpu` 让 ONNX 模型走 DirectML，`MIAOCR_DEVICE=cpu` 强制 CPU；不设就是默认的 CPU
+（见下面「推理设备」）。
+调试日志：默认不记；`MIAOCR_LOG=1`（或启动参数 `--log`、设置页「关于」里的「记录调试日志」开关）打开后写
+`~/.miaocr/run.log`，`MIAOCR_LOG=0` 用来压掉设置里的开关。优先级是 `--log` > `MIAOCR_LOG` > 设置。
+
 只跑某一个：`cargo test -p vision --lib recognizes_a_table -- --nocapture`（要先 call `vcvars64.bat`）。
 带 `EXPECT` 的变量给了就逐字核对结果，不给只打印。
 
 > 首次编译会从源码编译 MNN（`ocr-rs`），加上 gpui-kit 全量依赖约 15 分钟；之后增量秒级。
 > 改动依赖特性或换 cargo 子命令（build / check / test）可能触发 MNN 重编，尽量把改动攒一批再编。
+
+### 推理设备：默认 CPU，GPU 只留了实验开关
+
+`infer` 里有一个全局的推理设备（`Device::Auto | Cpu | Gpu`；`set_device` 切换后会卸掉已加载的模型，
+下次用时按新设备加载）。Windows 上的 GPU 走 DirectML（`ort` 的 `directml` 特性，预编译的 `onnxruntime.lib`
+里本来就带着这部分代码），不挑显卡品牌；运行时要求 exe 旁有 `DirectML.dll`。
+
+**GPU 没有在界面上开放**，只能用环境变量 `MIAOCR_DEVICE=gpu` 打开。依据是在一台 GT 730
+（驱动 30.0.14.7514）上的验证结果（2026-12-15，`vision` 里的 `gpu_*` 对比测试）：
+
+| 模型 | CPU | GPU（DirectML） |
+|---|---|---|
+| 去背景 IS-Net | 正常 | 建会话就失败：`DmlGraphFusionHelper.cpp(588) … 80070057`（E_INVALIDARG） |
+| 超分 Real-ESRGAN ×4 | 正常 | 运行时在 `Add` 节点上失败：`MLOperatorAuthorImpl.cpp(2508)` |
+| 探测用的最小模型（单个 Identity 节点，`infer::probe_gpu`） | 正常 | 能跑，建会话 + 推理 147–418 毫秒 |
+
+DirectML 能初始化、极简模型能跑，说明接法本身是对的；真实模型跑不了，推测是这块显卡或驱动的问题，
+没有再深究。像样的显卡上是否更快、结果和 CPU 是否一致都还没验证过，所以设置页里没有这个选项。
+换一台机器试：
+
+```powershell
+$env:PATH = "target\debug;$env:PATH"       # 进程要能找到 DirectML.dll（build.ps1 会把它放到这儿）
+$env:MIAOCR_DEVICE = "gpu"; .\target\debug\miaocr.exe --no-tray      # 状态条会显示 GPU
+
+# 跑 CPU / GPU 对比测试（要真实模型；切换了全局设备，必须单独跑、单线程）
+$env:MIAOCR_TEST_MODELS = "1"; $env:MIAOCR_TEST_IMAGE = "<一张照片>"; $env:MIAOCR_TEST_GPU = "1"
+cargo test -p vision --lib gpu_ -- --test-threads=1 --nocapture
+```
+
+GPU 跑不起来时测试只打印原因、不算失败；GPU 和 CPU 的结果平均每个像素差超过 4 才算失败。
+GPU 模式下加载或推理失败会直接报错，并提示「去掉环境变量 `MIAOCR_DEVICE` 再启动就回到 CPU」，不悄悄退回 CPU。
 
 ### 构建相关的硬性约束
 
@@ -346,32 +483,59 @@ $env:MIAOCR_TEST_AUDIO_DIR = "<放着 zh.mp3 / zh.flac / zh.ogg / zh.m4a 的目�
 3. **`TMP`/`TEMP` 指向工作区**：受限进程环境里 build-script 子进程对系统 TEMP
    无写权限，会表现为 `D8050` / `nmake: U1054`。`scripts/build.ps1` 已处理。
 4. **ort 只能有一份**：ONNX Runtime 静态链接进 `miaocr.exe`，所有 ort 依赖钉在 `=2.0.0-rc.12`；
-   不开 `copy-dylibs`（见 `AGENTS.md`），`DirectML.dll` 由脚本放到 exe 旁。
+   不开 `copy-dylibs`（见 `AGENTS.md`）。`crates/infer` 开着 ort 的 `directml` 特性
+   （特性是全工程统一的，改这一处就够）；`DirectML.dll` 由脚本放到 exe 旁，只有
+   `MIAOCR_DEVICE=gpu` 时才会被加载。
 5. **产物完整性标签**：沙箱里构建的 exe 带 Low 完整性标签会导致运行时写文件失败，
    `build.ps1` / `package.ps1` 会自动修复。
 
 数据目录是 `~/.miaocr/`：`settings.json`（界面与引擎设置）、`agent_config.json`（问 AI）、
-`models/`（模型包，含 `engine/audio/` 下的音频引擎）、`run.log` / `panic.log`。
+`models/`（模型包，含 `engine/audio/` 下的音频引擎）、`run.log`（调试日志，默认不写）、
+`panic.log`（崩溃信息，始终写）。
+
+### 打包与发版
+
+`.\scripts\package.ps1` 做三件事：release 构建（`--offline`）、调 `build-audio.ps1 -Dest release`
+构建音频引擎、在 `dist\` 里生成产物——散装的 `miaocr.exe` + `DirectML.dll` + `audio-engine\`
+（4 个文件，解压即用），以及两个 zip：
+
+- `miaocr-<版本>-win-x64.zip`：完整包；
+- `miaocr-audio-engine-<sherpa-onnx 版本>-win-x64.zip`：只有引擎，给「模型管理」里的 `engine-audio` 包
+  按需下载，文件名和清单里的下载地址对得上。
+
+开关：`-SkipBuild`（不重新构建，只打包 `target\release` 里现成的）、`-SkipAudioEngine`（不带引擎）、
+`-LibDir` / `-ArchiveDir`（传给 `build-audio.ps1`）、`-OutputDir`。主程序版本只在 `crates/ui/Cargo.toml`
+里写，zip 名从那里读；`catalog.rs` 里引擎包的下载地址写着某个 Release 的 tag，发新版时两处要一起改。
+
+发版（`.github/workflows/release.yml`）：推 `v*` tag → `cargo build --release --locked -p miaocr-ui` →
+`package.ps1 -SkipBuild`（和本地打包是同一条路径，会构建音频引擎、下载 sherpa-onnx 预编译库）→
+把 `dist/*.zip` 传到 Release，说明取自 `docs/release-notes/<tag>.md`。手动触发（workflow_dispatch）
+不打 tag，产物作为 artifact 上传，用来先验证一遍。CI 机器上没有 VS BuildTools 的固定路径，
+所以 `build-audio.ps1` 用 vswhere 找 vcvars，环境里已经有编译器（`msvc-dev-cmd` 配好的）时直接用。
 
 ## 7. 状态与剩余
 
 | 项 | 状态 |
 |---|---|
 | gpui-kit 0.13（gpui-pre 0.3.16 + gpui-component 0.13）| ✅ |
-| `modelhub`：清单、下载（续传 / 校验 / 镜像）、状态仓库 | ✅ 已登记 13 个包：9 个视觉模型包 + 音频引擎包（zip，自动解压）+ SenseVoice / Silero VAD / Kokoro |
-| `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）待验证 |
-| `apps`：注册表、`AppMeta` / `ParamSchema` / `Input` / `Output` | ✅ 9 个应用：文字识别、图片去背景、图像超分、图片打标、图片分类、公式识别、表格识别、语音识别、语音合成 |
-| UI：侧栏工作台、首页、文字识别页、语音识别页、语音合成页、通用工具页、模型管理、设置、状态条 | ✅ 通用工具页已承载 6 个视觉应用（下拉选项变化会按新参数重新处理） |
+| `modelhub`：清单、下载（续传 / 校验 / 镜像）、状态仓库 | ✅ 已登记 14 个包：9 个视觉模型包 + 音频引擎包（zip，自动解压）+ SenseVoice / Silero VAD / Kokoro / 流式 Zipformer |
+| `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）已接线但没进界面：GT 730 上真实模型跑不了，只留 `MIAOCR_DEVICE=gpu` 实验开关（见 §6「推理设备」） |
+| 打包与发版（`package.ps1`、`release.yml`） | ✅ 本地 `package.ps1` 全量跑通（约 16 分钟）：release 构建 + 音频引擎 + 两个 zip；打包目录里的程序启动后能找到 `audio-engine\` 里的引擎。GitHub Actions 的工作流改了，还没在远端跑过 |
+| `apps`：注册表、`AppMeta` / `ParamSchema` / `Input` / `Output` | ✅ 12 个应用：文字识别、图片去背景、图像超分、图片打标、图片分类、公式识别、表格识别、语音识别、语音合成、截图翻译朗读、证件照、实时字幕 |
+| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置、状态条 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
 | vision（8 引擎 + 检测 + 安装；PP-OCRv6 small，v5 自动回落）| ✅ 模型下载已改走 modelhub；新增 `ocr_line`（只识别不检测） |
 | 视觉模型 `vision/src/models` | ✅ 去背景（IS-Net、U²-Netp）、超分（Real-ESRGAN ×4）、打标（WD14 v3）、图片分类（中文 CLIP）、公式识别（TexTeller）、表格识别（SLANet-plus + PP-OCR），均在真实模型与界面上验证 |
 | 图片描述 | ⏸ 首版不纳入：能在 CPU 上流畅运行的小模型（ViT-GPT2、BLIP 等）只输出英文描述，效果一般；图片理解留到接入多模态大模型的「问 AI」 |
-| agent（提示词组装 + 循环 + 工具调用 + 真实参数 schema）| ✅ |
+| agent（提示词组装 + 循环 + 工具调用 + 真实参数 schema）| ✅ `run_turn_observed` 让界面能看到每次工具调用并随时停止 |
+| 问 AI 界面 + 应用注册成 Agent 工具（`tools::AppToolAdapter`） | ✅ 模拟接口下端到端验证（调 `app_tts` 真的合成了音频）；真实大模型接口还没用真 Key 跑过 |
 | Windows 原生选区（截图覆盖层 + 压暗 + 十字线 + 放大镜，多屏）| ✅ |
-| 单元测试（agent 20 + tools 5 + ui 13 + infer 12 + modelhub 9 + apps 10 + vision 48 + audio 19，另有 4 个音频集成测试（需真实引擎）和 1 个冒烟测试，另有 1 个冒烟测试）| ✅ |
+| 单元测试 | ✅ 2026-12-16 全量 189 项通过（agent 22、apps 30、tools 12、ui 24、infer 14、modelhub 9、vision 50、audio 22，另有 5 个音频集成测试（含流式识别）和 1 个冒烟测试） |
 | 音频引擎 `audio-engine`（sherpa-onnx 2.0.4 子进程，行式 JSON 协议） | ✅ 命令行与协议两种用法；转写、合成、VAD、取消都已验证 |
 | `audio` crate（引擎客户端、解码、重采样、WAV、录音、播放） | ✅ cpal 录音 / 播放在各自线程；集成测试需真实引擎（默认跳过） |
 | 语音识别页 / 语音合成页 | ✅ 文件与录音转写（时间戳、TXT / SRT 导出）、音色与语速、试听、保存 WAV |
-| 流式识别（Zipformer，给实时字幕用） | ⏳ 模型包待登记，放到组合应用一起做 |
-| 组合应用、问 AI 界面恢复 + 应用注册成 Agent 工具、托盘与全局快捷键 | ⏳ |
+| 流式识别（Zipformer）+ 实时字幕页 | ✅ 只支持中英文；用回放音频文件端到端验证，真实麦克风还没试 |
+| 组合应用：截图翻译朗读、证件照 | ✅ 截图翻译朗读三步在模拟翻译下验证；证件照只试过合成的人像，没试过真实照片 |
+| 托盘、全局快捷键、截图识别结果浮窗 | ✅ 图标、注册、点关闭后窗口隐藏（屏幕和任务栏上都不留，程序继续运行）、重新显示、退出、固定区域的截图识别都验证过；托盘菜单的点击和真实快捷键触发需要真人操作，没有自动验证；从托盘恢复后关闭按钮显示正常、也不会先闪一帧旧画面都验证过（让关闭按钮停在悬停状态下藏窗口，再走和托盘左键相同的「显示 + 激活」路径恢复，连拍屏幕上实际画面逐帧核对，并拿旧构建对照） |
+| 调试日志 | ✅ 默认不记（连 `run.log` 都不创建）；`--log` / `MIAOCR_LOG=1` / 设置页开关打开后才写，心跳也只在这时跑；五种组合都用空数据目录实测过 |
 | macOS / Linux 选区 | ⏳ 仍用全屏截图覆盖窗口 |
 | 百度云端 OCR 真机调用 | ⏳ 需消耗额度，仅验证参数透传 |

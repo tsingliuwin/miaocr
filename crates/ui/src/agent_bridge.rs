@@ -1,13 +1,15 @@
 //! Agent 桥接：组装 miaocr 系统提示词并调用 LLM，把「眼睛」与「大脑」接起来。
 //!
-//! 「问 AI」界面会在后续里程碑恢复：数据结构与 ~/.miaocr/agent_config.json 的读写
-//! 已经迁到 `settings.rs`，这里保留提示词组装和一次对话的执行逻辑。
-#![allow(dead_code)]
+//! 「问 AI」页面在 `pages/chat.rs`；这里负责提示词组装、模型接口的选择，
+//! 以及一轮对话的执行（工具调用逐条回报给界面、中途可以停）。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use agent::{order, render_context_snapshot, PromptContext, PromptSection, SystemPrompt};
-use llm::{ChatMessage, OpenAiCompatibleClient};
+use agent::{order, render_context_snapshot, PromptContext, PromptSection, SystemPrompt, ToolRegistry, TurnObserver};
+use llm::{ChatMessage, ChatResponse, LlmClient, OpenAiCompatibleClient, ToolCall};
+use serde_json::Value;
+use smol::channel::Sender;
 
 use crate::settings::AgentConfig;
 
@@ -20,6 +22,13 @@ pub struct AgentContext {
     pub backend: String,
     /// 最近一次识别结果。
     pub ocr_text: String,
+}
+
+/// 模拟接口的地址前缀：填它就不联网，走一遍界面流程（调试用）。
+pub const MOCK_BASE_URL: &str = "mock://";
+
+pub fn is_mock(config: &AgentConfig) -> bool {
+    config.base_url.trim().starts_with(MOCK_BASE_URL)
 }
 
 /// 构建 miaocr 的系统提示词（借鉴 deepseek-harness 的 order 分带约定）。
@@ -35,10 +44,11 @@ pub fn build_system_prompt(model: &str, backend: &str) -> SystemPrompt {
         "agent:persona",
         order::PERSONA,
         "Your working directory is {{cwd}}. You run on {{os}}, using the {{active_engine}} OCR engine.\n\
-         You can SEE the user's screen through OCR and screenshots. Ground every statement \
-         in what you actually observed; never invent OCR text, pixel positions, or screen content. \
-         If you are unsure what is on screen, capture it or say so. Reply concisely in the same \
-         language the user used.",
+         You can SEE the user's screen through OCR and screenshots, and you can run every local \
+         tool of the app (OCR, image matting, super resolution, tagging, speech recognition and \
+         synthesis, ...) through the `app_*` tools. Ground every statement in what you actually \
+         observed; never invent OCR text, pixel positions, or screen content. If you are unsure \
+         what is on screen, capture it or say so. Reply concisely in the same language the user used.",
     ))
     .unwrap();
     sp.add_section(PromptSection::new(
@@ -78,7 +88,9 @@ fn snapshot_body(ctx: &AgentContext) -> String {
         Some((x, y, w, h)) => lines.push(format!("Selected screen region: x={x}, y={y}, w={w}, h={h}")),
         None => lines.push("Selected screen region: none (ask the user to select one)".to_string()),
     }
-    lines.push(format!("Active OCR engine: {}", ctx.backend));
+    if !ctx.backend.trim().is_empty() {
+        lines.push(format!("Active OCR engine: {}", ctx.backend));
+    }
     let text = ctx.ocr_text.trim();
     if !text.is_empty() {
         let mut excerpt: String = text.chars().take(600).collect();
@@ -90,51 +102,223 @@ fn snapshot_body(ctx: &AgentContext) -> String {
     lines.join("\n")
 }
 
+/// 交给模型的用户消息：没有附带的识别文字时就是问题本身。
+pub fn user_prompt(ctx: Option<&AgentContext>, question: &str) -> String {
+    let question = question.trim();
+    let Some(ctx) = ctx.filter(|ctx| !ctx.ocr_text.trim().is_empty()) else {
+        return question.to_string();
+    };
+    let ocr = ctx.ocr_text.trim();
+    // 识别结果可能很长，只带前一段，其余的让模型自己按需看
+    let mut excerpt: String = ocr.chars().take(4000).collect();
+    if ocr.chars().count() > 4000 {
+        excerpt.push('…');
+    }
+    if question.is_empty() {
+        format!(
+            "以下是我从屏幕上识别到的文字：\n{excerpt}\n\n请简要说明这段内容。\
+             若需要识别屏幕上其它区域，可调用 ocr_read 工具（不要臆测未见内容）。"
+        )
+    } else {
+        format!(
+            "以下是我从屏幕上识别到的文字：\n{excerpt}\n\n我的问题：{question}\n\n\
+             如果现有文字不足以回答，可调用 ocr_read / screenshot 工具补充观察；不要臆测未见内容。"
+        )
+    }
+}
+
+/// 模型接口：地址以 [`MOCK_BASE_URL`] 开头时用不联网的模拟客户端。
+pub fn client_for(config: &AgentConfig) -> Box<dyn LlmClient> {
+    if is_mock(config) {
+        Box::new(MockClient::default())
+    } else {
+        Box::new(OpenAiCompatibleClient::new(
+            config.base_url.clone(),
+            config.api_key.clone(),
+        ))
+    }
+}
+
+fn assemble(ctx: &AgentContext, config: &AgentConfig) -> Result<(SystemPrompt, ToolRegistry, String), String> {
+    let mut sp = build_system_prompt(&config.model, &ctx.backend);
+    let registry = tools::build_default_tools();
+    registry.add_to_prompt(&mut sp);
+    let body = snapshot_body(ctx);
+    sp.add_context(PromptContext::new("runtime", 0, body));
+    let assembly = sp.assemble();
+    let snapshot = render_context_snapshot(&assembly).map_err(|e| e.to_string())?;
+    Ok((sp, registry, snapshot))
+}
+
+fn config_error(config: &AgentConfig) -> Option<String> {
+    if !is_mock(config) && config.api_key.trim().is_empty() {
+        Some("还没有配置大模型接口：请到「设置 → 问 AI」里填好 API Key".to_string())
+    } else {
+        None
+    }
+}
+
 /// 把 OCR 文本 + 运行时快照 + 用户问题交给 Agent（多轮 + 工具循环）。
 ///
 /// `history` 是上一轮返回的会话历史；返回 `(本轮回答, 更新后的历史)`。
 /// 调用方（UI / worker）负责保存历史，并在重新选区或清空时丢弃它。
+#[allow(dead_code)] // 界面走 `chat_turn`；这个同步版本留给脚本和测试
 pub fn run_agent(
     ctx: &AgentContext,
     config: &AgentConfig,
     question: &str,
     mut history: Vec<ChatMessage>,
 ) -> Result<(String, Vec<ChatMessage>), String> {
-    if config.api_key.trim().is_empty() {
-        return Err("未配置 API Key：请在设置页填入，或编辑 ~/.miaocr/agent_config.json".into());
+    if let Some(message) = config_error(config) {
+        return Err(message);
     }
-    let mut sp = build_system_prompt(&config.model, &ctx.backend);
-    let registry = tools::build_default_tools();
-    registry.add_to_prompt(&mut sp);
-
-    let body = snapshot_body(ctx);
-    sp.add_context(PromptContext::new("runtime", 0, body));
-    let assembly = sp.assemble();
-    let snapshot = render_context_snapshot(&assembly).map_err(|e| e.to_string())?;
-
-    let client = OpenAiCompatibleClient::new(config.base_url.clone(), config.api_key.clone());
-    let agent = agent::Agent::new(sp, &client);
-
-    let ocr = if ctx.ocr_text.trim().is_empty() {
-        "（当前没有识别到文字，可调用 screenshot 或 ocr_read 获取）"
-    } else {
-        ctx.ocr_text.trim()
-    };
-    let question = question.trim();
-    let prompt = if question.is_empty() {
-        format!(
-            "以下是我从屏幕上识别到的文字：\n{ocr}\n\n请简要说明这段内容。\
-             若需要识别屏幕上其它区域，可调用 ocr_read 工具（不要臆测未见内容）。"
-        )
-    } else {
-        format!(
-            "以下是我从屏幕上识别到的文字：\n{ocr}\n\n我的问题：{question}\n\n\
-             如果现有文字不足以回答，可调用 ocr_read / screenshot 工具补充观察；不要臆测未见内容。"
-        )
-    };
-
+    let (sp, registry, snapshot) = assemble(ctx, config)?;
+    let client = client_for(config);
+    let agent = agent::Agent::new(sp, client.as_ref());
+    let prompt = user_prompt(Some(ctx), question);
     let answer = agent.run_turn(&mut history, &prompt, &config.model, &registry, Some(&snapshot))?;
     Ok((answer, history))
+}
+
+// ── 一轮对话的事件流 ───────────────────────────────────────────────────────
+
+/// 一轮对话里回传给界面的事件。
+#[derive(Debug)]
+pub enum ChatEvent {
+    /// 模型请求调用工具。
+    ToolCall { name: String, detail: String },
+    /// 工具执行完了；失败时 `ok` 为 false。
+    ToolResult { name: String, ok: bool },
+    /// 这一轮结束了。`answer` 是最终回复和更新后的历史；`stopped` 表示是被用户停掉的。
+    Finished {
+        answer: Result<(String, Vec<ChatMessage>), String>,
+        stopped: bool,
+    },
+}
+
+/// 工具参数的摘要：压缩成一行，最多 `max` 个字。
+pub fn summarize_args(args: &Value, max: usize) -> String {
+    let compact: String = args.to_string().chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.chars().count() <= max {
+        return compact;
+    }
+    let mut head: String = compact.chars().take(max).collect();
+    head.push('…');
+    head
+}
+
+/// 把途中的工具调用和取消信号接到界面上的观察者。
+struct UiObserver {
+    tx: Sender<ChatEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl TurnObserver for UiObserver {
+    fn on_tool_call(&self, name: &str, args: &Value) {
+        let _ = self.tx.try_send(ChatEvent::ToolCall {
+            name: name.to_string(),
+            detail: summarize_args(args, 80),
+        });
+    }
+
+    fn on_tool_result(&self, name: &str, result: &str) {
+        let _ = self.tx.try_send(ChatEvent::ToolResult {
+            name: name.to_string(),
+            ok: !result.starts_with("error:"),
+        });
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// 跑一轮对话：在调用线程上阻塞到结束，工具调用和最终结果经 `tx` 送出。
+/// `cancel` 置位后在下一步之前停手（正在跑的工具会跑完）。
+pub fn chat_turn(
+    config: &AgentConfig,
+    ctx: Option<&AgentContext>,
+    question: &str,
+    history: Vec<ChatMessage>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<ChatEvent>,
+) {
+    let mut stopped = false;
+    let answer = match config_error(config) {
+        Some(message) => Err(message),
+        None => {
+            let ctx = ctx.cloned().unwrap_or_default();
+            match assemble(&ctx, config) {
+                Err(e) => Err(e),
+                Ok((sp, registry, snapshot)) => {
+                    let client = client_for(config);
+                    let agent = agent::Agent::new(sp, client.as_ref());
+                    let observer = UiObserver {
+                        tx: tx.clone(),
+                        cancel: Arc::clone(&cancel),
+                    };
+                    let prompt = user_prompt(Some(&ctx), question);
+                    let mut history = history;
+                    match agent.run_turn_observed(&mut history, &prompt, &config.model, &registry, Some(&snapshot), &observer) {
+                        Ok(answer) => Ok((answer, history)),
+                        Err(e) if e == agent::CANCELLED => {
+                            stopped = true;
+                            Err("已停止".to_string())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        }
+    };
+    let _ = smol::block_on(tx.send(ChatEvent::Finished { answer, stopped }));
+}
+
+/// 不联网的模拟模型：第一次请求调用语音合成工具，之后把工具返回的内容复述一遍。
+/// 用来在没有接口的情况下走通「问 AI」的界面流程。
+pub struct MockClient {
+    calls: Mutex<u32>,
+}
+
+impl Default for MockClient {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(0),
+        }
+    }
+}
+
+impl LlmClient for MockClient {
+    fn chat(&self, req: &llm::ChatRequest) -> Result<ChatResponse, String> {
+        let call = {
+            let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            *calls += 1;
+            *calls
+        };
+        let tool_result = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool")
+            .map(|m| m.content.clone());
+        match (call, tool_result) {
+            (1, _) | (_, None) => Ok(ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "mock-call-1".into(),
+                    name: "app_tts".into(),
+                    arguments: r#"{"text":"你好，这是喵Agent 的模拟回复。"}"#.into(),
+                }],
+            }),
+            (_, Some(result)) => Ok(ChatResponse {
+                content: format!(
+                    "（模拟回复：接口地址填的是 mock://，没有连接真实模型。）\n\
+                     我调用了「语音合成」工具，它返回：\n{result}"
+                ),
+                tool_calls: Vec::new(),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,5 +353,94 @@ mod tests {
         let body = snapshot_body(&AgentContext::default());
         assert!(body.contains("region: none"));
         assert!(!body.contains("Latest OCR text"));
+        assert!(!body.contains("Active OCR engine"), "没有引擎时不写这一行");
+    }
+
+    #[test]
+    fn prompt_is_the_question_when_nothing_is_attached() {
+        assert_eq!(user_prompt(None, "  你好 "), "你好");
+        let ctx = AgentContext::default();
+        assert_eq!(user_prompt(Some(&ctx), "你好"), "你好");
+    }
+
+    #[test]
+    fn prompt_carries_attached_text() {
+        let ctx = AgentContext {
+            ocr_text: "开饭时间早上9点".into(),
+            ..AgentContext::default()
+        };
+        let prompt = user_prompt(Some(&ctx), "翻译成英文");
+        assert!(prompt.contains("开饭时间早上9点"));
+        assert!(prompt.contains("我的问题：翻译成英文"));
+        // 不带问题也可以：让模型解释这段文字
+        let explain = user_prompt(Some(&ctx), "");
+        assert!(explain.contains("请简要说明这段内容"));
+    }
+
+    #[test]
+    fn mock_is_selected_by_base_url() {
+        let config = AgentConfig {
+            base_url: "mock://x".into(),
+            ..AgentConfig::default()
+        };
+        assert!(is_mock(&config));
+        assert!(config_error(&config).is_none(), "模拟接口不需要 API Key");
+        assert!(config_error(&AgentConfig::default()).is_some());
+    }
+
+    /// 模拟模型第一次调工具，拿到结果后复述。
+    #[test]
+    fn mock_client_calls_a_tool_then_echoes() {
+        let client = MockClient::default();
+        let first = client
+            .chat(&llm::ChatRequest {
+                model: String::new(),
+                messages: vec![ChatMessage::new("user", "hi")],
+                tools: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(first.tool_calls[0].name, "app_tts");
+        let second = client
+            .chat(&llm::ChatRequest {
+                model: String::new(),
+                messages: vec![
+                    ChatMessage::new("user", "hi"),
+                    ChatMessage::tool_result("mock-call-1", "已生成音频：x.wav"),
+                ],
+                tools: Vec::new(),
+            })
+            .unwrap();
+        assert!(second.tool_calls.is_empty());
+        assert!(second.content.contains("已生成音频：x.wav"));
+    }
+
+    #[test]
+    fn args_are_summarized() {
+        let args = serde_json::json!({ "text": "你好 世界", "path": "a.png" });
+        assert_eq!(summarize_args(&args, 80), r#"{"text":"你好世界","path":"a.png"}"#);
+        assert!(summarize_args(&args, 10).ends_with('…'));
+        assert_eq!(summarize_args(&args, 10).chars().count(), 11);
+    }
+
+    /// 没配置接口时，一轮对话以明确的错误结束，不会去发请求。
+    #[test]
+    fn turn_without_api_key_finishes_with_a_hint() {
+        let (tx, rx) = smol::channel::unbounded();
+        chat_turn(
+            &AgentConfig::default(),
+            None,
+            "你好",
+            Vec::new(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
+        let event = smol::block_on(rx.recv()).unwrap();
+        match event {
+            ChatEvent::Finished { answer, stopped } => {
+                assert!(!stopped);
+                assert!(answer.unwrap_err().contains("API Key"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

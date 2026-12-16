@@ -16,4 +16,7 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = [
     "download-binaries",
     "tls-native",
     "api-24",
+    # DirectML 执行提供程序（Windows 上任何支持 DirectX 12 的显卡）。预编译包里本来就带着
+    # 这部分代码，不开特性时链接器会把它丢掉；开了之后运行时再按设置选 CPU 还是 GPU。
+    "directml",
 ] }

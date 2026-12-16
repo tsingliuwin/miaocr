@@ -33,6 +33,41 @@ pub enum Output {
     Text(String),
     Image(ImagePayload),
     Audio(AudioPayload),
+    /// 组合应用一次给出几样东西：一段文字，外加可选的图片和音频。
+    Composite {
+        text: String,
+        image: Option<ImagePayload>,
+        audio: Option<AudioPayload>,
+    },
+}
+
+impl Output {
+    /// 产出里的文字部分（图片、音频不算）。
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Output::Text(text) => Some(text),
+            Output::Composite { text, .. } => Some(text),
+            Output::Image(_) | Output::Audio(_) => None,
+        }
+    }
+
+    /// 产出里的图片部分。
+    pub fn image(&self) -> Option<&ImagePayload> {
+        match self {
+            Output::Image(payload) => Some(payload),
+            Output::Composite { image, .. } => image.as_ref(),
+            Output::Text(_) | Output::Audio(_) => None,
+        }
+    }
+
+    /// 产出里的音频部分。
+    pub fn audio(&self) -> Option<&AudioPayload> {
+        match self {
+            Output::Audio(payload) => Some(payload),
+            Output::Composite { audio, .. } => audio.as_ref(),
+            Output::Text(_) | Output::Image(_) => None,
+        }
+    }
 }
 
 impl Input {
@@ -117,6 +152,15 @@ impl CancelToken {
     /// 底层的标志，给需要自己持有 `Arc<AtomicBool>` 的调用方（音频引擎）用。
     pub fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.0.clone()
+    }
+}
+
+/// 把一个闭包当进度回调用。
+pub struct FnProgress<'a>(pub &'a (dyn Fn(f32, &str) + Sync));
+
+impl Progress for FnProgress<'_> {
+    fn report(&self, fraction: f32, message: &str) {
+        (self.0)(fraction, message)
     }
 }
 

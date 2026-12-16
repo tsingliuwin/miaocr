@@ -6,7 +6,8 @@
 //! - 同一份模型文件只加载一份会话，并按内存预算自动卸载最久没用的（[`SessionCache`]）；
 //! - 提供张量读写与图像预处理的小工具。
 //!
-//! 目前只启用 CPU 执行提供器，GPU 相关接口留到验证通过后再开放。
+//! 默认用 CPU；GPU（Windows 上的 DirectML）没有在界面上开放，只能用环境变量 `MIAOCR_DEVICE=gpu`
+//! 打开做实验，见 [`apply_env_device`]。
 
 mod cache;
 mod image;
@@ -14,7 +15,11 @@ mod tensor;
 
 use std::panic::AssertUnwindSafe;
 
-pub use cache::{default_threads, threads, LoadedModel, ModelInfo, SessionCache};
+pub use cache::{
+    apply_env_device, default_threads, device, probe_gpu, set_device, threads, Device, LoadedModel,
+    ModelInfo, SessionCache,
+};
+pub(crate) use cache::run_error;
 pub use image::{
     chw_f32_to_rgb, gray_to_f32, resize_bgr, resize_gray, resize_rgb, rgb_to_chw_f32,
     rgb_to_chw_normalized, rgb_to_chw_pm1, IMAGENET_MEAN, IMAGENET_STD,

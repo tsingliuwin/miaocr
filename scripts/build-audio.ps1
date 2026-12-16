@@ -12,6 +12,9 @@
   产物：miaocr-audio-engine.exe 和它依赖的 DLL 会复制到主程序的 target\<debug|release>\
   旁边，主程序启动时在同目录找引擎。
 
+  需要 MSVC 环境：环境里已经配好（GitHub Actions 的 msvc-dev-cmd）就直接用，
+  否则用 vswhere 找 vcvars64.bat。
+
 .PARAMETER Debug
   构建 Debug 版本。默认是 Release：引擎是独立进程、很少需要调试，而 Debug 版慢一倍
   （TTS 实时率 1.37 对 0.71，模型加载 11 秒对 3.7 秒）。
@@ -65,6 +68,8 @@ if (-not $LibDir) {
                 "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v$sherpaVersion/$archiveName",
                 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$sherpaVersion/$archiveName"
             )
+            # GitHub Actions 的机器直连 GitHub 更快，不用先绕一遍代理
+            if ($env:GITHUB_ACTIONS) { [array]::Reverse($urls) }
             $ok = $false
             foreach ($url in $urls) {
                 Write-Host "下载 $url" -ForegroundColor Cyan
@@ -87,17 +92,28 @@ if (-not $LibDir) {
     }
 }
 
-$vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-if (-not (Test-Path $vcvars)) {
-    Write-Host "找不到 vcvars64.bat，请确认已安装 VS Build Tools + Windows SDK" -ForegroundColor Red
-    exit 1
+# MSVC 环境：环境里已经有了（GitHub Actions 的 msvc-dev-cmd 配好的：VCToolsInstallDir 设了、cl 在 PATH 上）
+# 就直接用；否则用 vswhere 找最新的一套 VS 来 call vcvars64——发版机器上装的不一定是 BuildTools。
+$callVcvars = ""
+if (-not ($env:VCToolsInstallDir -and (Get-Command cl.exe -ErrorAction SilentlyContinue))) {
+    $vcvars = $null
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($install) { $vcvars = Join-Path $install "VC\Auxiliary\Build\vcvars64.bat" }
+    }
+    if (-not $vcvars -or -not (Test-Path $vcvars)) {
+        Write-Host "找不到 vcvars64.bat，请确认已安装 VS / VS Build Tools（含 C++ 工具）+ Windows SDK" -ForegroundColor Red
+        exit 1
+    }
+    $callVcvars = "call `"$vcvars`" >nul 2>&1 && "
 }
 $tmp = Join-Path $root ".tmp"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
 $flag = if ($Debug) { "" } else { "--release" }
-Write-Host "> cargo build $flag --manifest-path crates\audio-engine\Cargo.toml" -ForegroundColor Cyan
-cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && set `"CARGO_TARGET_DIR=$target`" && call `"$vcvars`" >nul 2>&1 && cargo build $flag --manifest-path `"$manifest`""
+Write-Host "> cargo build $flag --locked --manifest-path crates\audio-engine\Cargo.toml" -ForegroundColor Cyan
+cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && set `"CARGO_TARGET_DIR=$target`" && $callVcvars cargo build $flag --locked --manifest-path `"$manifest`""
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 引擎和它依赖的 DLL 放到主程序 exe 旁边。

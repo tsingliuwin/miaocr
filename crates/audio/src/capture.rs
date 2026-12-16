@@ -94,9 +94,27 @@ impl Recorder {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         Pcm {
-            sample_rate: self.shared.sample_rate.load(Ordering::SeqCst),
+            sample_rate: self.sample_rate(),
             samples: samples.clone(),
         }
+    }
+
+    /// 录音设备的采样率。
+    pub fn sample_rate(&self) -> u32 {
+        self.shared.sample_rate.load(Ordering::SeqCst)
+    }
+
+    /// 从 `cursor` 开始的新录音（拷贝），并把 `cursor` 挪到末尾。
+    /// 流式识别一块一块地取新声音用。
+    pub fn take_since(&self, cursor: &mut usize) -> Vec<f32> {
+        let samples = self
+            .shared
+            .samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fresh = samples[(*cursor).min(samples.len())..].to_vec();
+        *cursor = samples.len();
+        fresh
     }
 
     /// 当前电平（RMS，0 到 1），给界面画音量条。

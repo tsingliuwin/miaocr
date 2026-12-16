@@ -107,7 +107,7 @@ impl HomePage {
         let mut packs_row = h_flex().flex_wrap().gap_1p5();
         for pack_id in meta.packs {
             if let Some(pack) = modelhub::pack(pack_id) {
-                packs_row = packs_row.child(pack_chip(pack, cx));
+                packs_row = packs_row.child(pack_chip(meta.id, pack, cx));
             }
         }
 
@@ -255,7 +255,11 @@ impl HomePage {
 }
 
 /// 首页上模型包的小标签：名字 + 状态，没下载的带一个下载按钮。
-fn pack_chip(pack: &'static modelhub::ModelPack, cx: &App) -> AnyElement {
+///
+/// `scope` 是这张卡片对应的应用 id：同一个模型包会出现在好几张卡片上（去背景模型同时属于
+/// 「图片去背景」和「证件照」），按钮的元素 ID 要带上应用才不会重复——重复的无障碍节点 ID
+/// 在 debug 构建里会让 gpui 直接 panic。
+fn pack_chip(scope: &str, pack: &'static modelhub::ModelPack, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let mut chip = h_flex()
         .gap_1p5()
@@ -286,20 +290,23 @@ fn pack_chip(pack: &'static modelhub::ModelPack, cx: &App) -> AnyElement {
         PackStatus::Failed(_) => chip.child(format!("{} 下载失败", pack.name)),
         PackStatus::Missing { partial } if partial > 0 => chip
             .child(format!("{} 已暂停", pack.name))
-            .child(download_button(pack)),
+            .child(download_button(scope, pack)),
         _ => chip
             .child(format!(
                 "{} · {}",
                 pack.name,
                 modelhub::format_bytes(pack.total_bytes)
             ))
-            .child(download_button(pack)),
+            .child(download_button(scope, pack)),
     };
     chip.into_any_element()
 }
 
-fn download_button(pack: &'static modelhub::ModelPack) -> Button {
-    Button::new(SharedString::from(format!("home-download-{}", pack.id)))
+fn download_button(scope: &str, pack: &'static modelhub::ModelPack) -> Button {
+    Button::new(SharedString::from(format!(
+        "home-download-{scope}-{}",
+        pack.id
+    )))
         .ghost()
         .compact()
         .label("下载")

@@ -311,6 +311,7 @@ dependencies = [
  "anyhow",
  "audio",
  "image 0.25.10",
+ "llm",
  "modelhub",
  "serde_json",
  "vision",
@@ -5316,7 +5317,7 @@ dependencies = [
 
 [[package]]
 name = "miaocr-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "agent",
  "anyhow",
@@ -5327,6 +5328,7 @@ dependencies = [
  "infer",
  "libloading",
  "llm",
+ "log",
  "modelhub",
  "raw-window-handle",
  "screenshots",
@@ -9104,7 +9106,9 @@ name = "tools"
 version = "0.1.0"
 dependencies = [
  "agent",
+ "apps",
  "arboard",
+ "audio",
  "enigo",
  "image 0.25.10",
  "screenshots",

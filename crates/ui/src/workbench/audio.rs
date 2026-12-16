@@ -241,11 +241,15 @@ pub(crate) fn waveform(peaks: Arc<Vec<f32>>, played: Option<f32>, cx: &App) -> A
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let gap = 1.0;
-            let bar_width = ((width - gap * (count as f32 - 1.0)) / count as f32).max(1.0);
+            // 每根竖条至少 3 像素；放不下时把相邻的峰合并成一根，取其中最大的
+            let stride = ((count as f32 * 3.0 / width.max(1.0)).ceil() as usize).max(1);
+            let shown = count.div_ceil(stride);
+            let bar_width = ((width - gap * (shown as f32 - 1.0)) / shown as f32).max(1.0);
             let half = height / 2.0;
             let played_bars =
-                played.map(|fraction| (fraction.clamp(0.0, 1.0) * count as f32) as usize);
-            for (index, peak) in peaks.iter().enumerate() {
+                played.map(|fraction| (fraction.clamp(0.0, 1.0) * shown as f32) as usize);
+            for (index, group) in peaks.chunks(stride).enumerate() {
+                let peak = group.iter().copied().fold(0.0f32, f32::max);
                 let color = if played_bars.is_some_and(|bars| index < bars) {
                     theme.primary
                 } else {
@@ -273,7 +277,8 @@ pub(crate) fn level_meter(level: f32, cx: &App) -> AnyElement {
         |_, _, _| (),
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx: &mut App| {
             let ratio = level.clamp(0.0, 1.0);
-            window.paint_quad(fill(bounds, theme.muted));
+            // 轨道用边框色：卡片底色和 muted 很接近，用 muted 时看不出条子在哪
+            window.paint_quad(fill(bounds, theme.border));
             let width = f32::from(bounds.size.width) * ratio;
             let filled = Bounds::new(
                 bounds.origin,

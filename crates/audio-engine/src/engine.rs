@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use sherpa_onnx::{
     OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, OfflineTtsConfig,
-    OfflineTtsKokoroModelConfig, VadModelConfig, VoiceActivityDetector,
+    OfflineTtsKokoroModelConfig, OnlineRecognizerConfig, OnlineTransducerModelConfig,
+    VadModelConfig, VoiceActivityDetector,
 };
 
 /// 转成 sherpa-onnx 能接受的路径字符串：UTF-8 + 正斜杠。
@@ -43,6 +44,45 @@ pub fn sense_voice_config(
     config.model_config.tokens = Some(tokens);
     config.model_config.num_threads = threads.max(1);
     config.model_config.provider = Some("cpu".to_string());
+    Ok(config)
+}
+
+/// 流式识别（Zipformer transducer，中英双语）的配置。模型目录里是 encoder / decoder /
+/// joiner 和 `tokens.txt`：优先用官方发布的 `*-epoch-99-avg-1`，其中量化版（int8）优先。
+pub fn zipformer_config(model_dir: &Path, threads: i32) -> Result<OnlineRecognizerConfig> {
+    let pick = |names: &[&str]| -> Result<String> {
+        names
+            .iter()
+            .find_map(|name| existing(model_dir, name))
+            .with_context(|| format!("模型目录里没有 {}", names[0]))
+    };
+    let mut config = OnlineRecognizerConfig::default();
+    config.model_config.transducer = OnlineTransducerModelConfig {
+        encoder: Some(pick(&[
+            "encoder-epoch-99-avg-1.int8.onnx",
+            "encoder-epoch-99-avg-1.onnx",
+            "encoder.int8.onnx",
+            "encoder.onnx",
+        ])?),
+        decoder: Some(pick(&["decoder-epoch-99-avg-1.onnx", "decoder.onnx"])?),
+        joiner: Some(pick(&[
+            "joiner-epoch-99-avg-1.int8.onnx",
+            "joiner-epoch-99-avg-1.onnx",
+            "joiner.int8.onnx",
+            "joiner.onnx",
+        ])?),
+    };
+    config.model_config.tokens =
+        Some(existing(model_dir, "tokens.txt").context("模型目录里没有 tokens.txt")?);
+    config.model_config.num_threads = threads.max(1);
+    config.model_config.provider = Some("cpu".to_string());
+    config.feat_config.sample_rate = 16000;
+    config.feat_config.feature_dim = 80;
+    config.decoding_method = Some("greedy_search".to_string());
+    // 端点检测：说完一句停顿一小会儿就算一句结束，和 VAD 一起断句
+    config.enable_endpoint = true;
+    config.rule2_min_trailing_silence = 0.8;
+    config.rule3_min_utterance_length = 20.0;
     Ok(config)
 }
 

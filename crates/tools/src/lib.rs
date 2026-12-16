@@ -1,4 +1,5 @@
-//! Agent 工具箱：把「眼睛」（vision）能力包装成模型可调用的工具。
+//! Agent 工具箱：把「眼睛」（vision）能力包装成模型可调用的工具，
+//! 再把应用注册表里的每个应用也登记成工具（`app_<id>`，见 `app_tools`）。
 
 use std::sync::{Arc, Mutex};
 
@@ -6,6 +7,11 @@ use agent::{Tool, ToolRegistry};
 use enigo::{Keyboard, Mouse};
 use serde_json::Value;
 use vision::BackendType;
+
+mod app_tools;
+
+pub use app_tools::{is_tool_app, register_app_tools, set_output_dir, tool_name};
+pub use app_tools::AppToolAdapter;
 
 /// 当前 OCR 引擎。UI 在启动和切换引擎时写入，`ocr_read` 在模型未显式
 /// 指定 backend 时使用它，保证工具行为与用户在界面上选择的引擎一致。
@@ -374,7 +380,7 @@ impl Tool for ShellTool {
     }
 }
 
-/// 构建默认工具集。
+/// 构建默认工具集：屏幕与系统的基本工具，加上应用注册表里的每一个应用（`app_<id>`）。
 pub fn build_default_tools() -> ToolRegistry {
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(OcrReadTool));
@@ -387,6 +393,7 @@ pub fn build_default_tools() -> ToolRegistry {
     reg.register(Arc::new(KeyboardTypeTool));
     reg.register(Arc::new(ScrollTool));
     reg.register(Arc::new(WebFetchTool));
+    register_app_tools(&mut reg);
     reg
 }
 
@@ -418,7 +425,10 @@ mod tests {
         ] {
             assert!(reg.get(name).is_some(), "missing tool {name}");
         }
-        assert_eq!(reg.schemas().len(), 10);
+        // 基本工具 10 个，再加上每个能一次性跑完的应用
+        let app_tools = apps::all().iter().filter(|a| is_tool_app(a.as_ref())).count();
+        assert_eq!(reg.schemas().len(), 10 + app_tools);
+        assert!(reg.get("app_matting").is_some());
     }
 
     #[test]

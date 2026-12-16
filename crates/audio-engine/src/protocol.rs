@@ -8,6 +8,14 @@
 //! 取消  {"id": 9, "method": "cancel", "target": 1}  让 1 号请求停手
 //! ```
 //!
+//! 流式识别是一个有状态的会话，同一时间只有一路：
+//!
+//! ```text
+//! {"method": "stream_open", "model_dir": "...", "vad_model": "..."}           新建一路
+//! {"method": "stream_push", "samples": "<base64 f32>"}   喂一块 16 kHz 采样，返回 partial / final
+//! {"method": "stream_close"}                                                   收尾并结束
+//! ```
+//!
 //! 采样一律用 base64 编码的小端 f32，不在进程之间传文件路径。
 //! 请求在工作线程里顺序执行，读 stdin 的线程不会被阻塞，所以合成途中还能收到取消。
 //! 取消带着目标请求的 id：它可能比目标请求本身更早被工作线程看到，
@@ -25,9 +33,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Map, Value};
-use sherpa_onnx::{GenerationConfig, OfflineRecognizer, OfflineTts, VoiceActivityDetector};
+use sherpa_onnx::{GenerationConfig, OfflineRecognizer, OfflineTts, OnlineRecognizer, VoiceActivityDetector};
 
 use crate::engine;
+use crate::live::{LiveEvent, LiveSession};
 
 /// 识别输入固定 16 kHz：VAD 的窗口按 16 kHz 配置，主程序负责重采样。
 const ASR_SAMPLE_RATE: i32 = 16000;
@@ -88,6 +97,10 @@ struct Worker {
     asr: Option<(String, OfflineRecognizer)>,
     tts: Option<(String, OfflineTts)>,
     vad: Option<(String, VoiceActivityDetector)>,
+    /// 流式识别器，按目录和线程数缓存。
+    online: Option<(String, OnlineRecognizer)>,
+    /// 正在进行的那一路流式识别。
+    stream: Option<LiveSession>,
 }
 
 fn map<const N: usize>(entries: [(&str, Value); N]) -> Map<String, Value> {
@@ -143,6 +156,19 @@ fn decode_samples(value: &Value) -> Result<Vec<f32>> {
     Ok(samples)
 }
 
+/// 一次流式推送的结果：当前这句的中间文字、断句时的最终文字、起止时间（秒）。
+fn live_payload(event: LiveEvent) -> Map<String, Value> {
+    map([
+        ("partial", json!(event.partial)),
+        (
+            "final",
+            event.final_text.map(Value::String).unwrap_or(Value::Null),
+        ),
+        ("start", json!(event.start)),
+        ("end", json!(event.end)),
+    ])
+}
+
 pub fn run() -> Result<()> {
     let out = Output::new();
     let cancel = Arc::new(AtomicI64::new(CANCEL_NONE));
@@ -159,6 +185,8 @@ pub fn run() -> Result<()> {
                     asr: None,
                     tts: None,
                     vad: None,
+                    online: None,
+                    stream: None,
                 };
                 for job in rx {
                     worker.execute(job);
@@ -242,8 +270,13 @@ impl Worker {
                 self.asr = None;
                 self.tts = None;
                 self.vad = None;
+                self.online = None;
+                self.stream = None;
                 Ok(map([]))
             }
+            "stream_open" => self.stream_open(&params),
+            "stream_push" => self.stream_push(&params),
+            "stream_close" => self.stream_close(),
             other => Err(anyhow!("未知方法：{other}")),
         };
         // 这次请求的取消到这里用完了，别留给下一个。
@@ -312,6 +345,48 @@ impl Worker {
             self.tts = Some((key.clone(), tts));
         }
         Ok((key, self.tts.as_ref().map_or(0, |(_, t)| t.sample_rate())))
+    }
+
+    /// 开始一路流式识别：加载流式模型（按目录和线程数缓存），新建识别流和 VAD。
+    /// 同一时间只有一路，再调一次就换掉前一路。
+    fn stream_open(&mut self, params: &Map<String, Value>) -> Result<Map<String, Value>> {
+        let dir = Self::param(params, "model_dir")?
+            .as_str()
+            .context("model_dir 必须是字符串")?;
+        let vad_model = Self::param(params, "vad_model")?
+            .as_str()
+            .context("vad_model 必须是字符串")?;
+        let threads = Self::threads(params);
+        let key = format!("{dir}|{threads}");
+        if self.online.as_ref().is_none_or(|(k, _)| k != &key) {
+            let config = engine::zipformer_config(Path::new(dir), threads)?;
+            let recognizer = OnlineRecognizer::create(&config)
+                .with_context(|| format!("加载流式识别模型失败：{dir}"))?;
+            self.online = Some((key, recognizer));
+        }
+        let recognizer = &self.online.as_ref().context("识别器未加载")?.1;
+        self.stream = Some(LiveSession::new(recognizer, Path::new(vad_model))?);
+        Ok(map([("sample_rate", json!(crate::live::SAMPLE_RATE))]))
+    }
+
+    /// 喂一块 16 kHz 采样。
+    fn stream_push(&mut self, params: &Map<String, Value>) -> Result<Map<String, Value>> {
+        let samples = decode_samples(Self::param(params, "samples")?)?;
+        let stream = self
+            .stream
+            .as_mut()
+            .context("没有打开的流，先发 stream_open")?;
+        let recognizer = &self.online.as_ref().context("识别器未加载")?.1;
+        Ok(live_payload(stream.push(recognizer, &samples)))
+    }
+
+    /// 结束这一路，把最后没断句的语音收尾。
+    fn stream_close(&mut self) -> Result<Map<String, Value>> {
+        let Some(mut stream) = self.stream.take() else {
+            return Ok(map([]));
+        };
+        let recognizer = &self.online.as_ref().context("识别器未加载")?.1;
+        Ok(live_payload(stream.finish(recognizer)))
     }
 
     fn transcribe(

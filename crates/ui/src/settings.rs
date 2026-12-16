@@ -60,9 +60,17 @@ impl ThemeSetting {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_hotkey() -> String {
+    crate::tray::DEFAULT_HOTKEY.to_string()
+}
+
 /// 引擎与界面设置，持久化到 `~/.miaocr/settings.json`。
 /// 新增字段一律带 `#[serde(default)]`，旧配置文件可以直接读。
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub selected_backend: Option<String>,
@@ -88,6 +96,35 @@ pub struct AppSettings {
     pub output_dir: Option<String>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// 点右上角的关闭时缩到托盘，而不是退出。
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// 截图识别的全局快捷键（`Ctrl+Alt+Q` 这样的写法），`off` 表示不启用。
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// 记录调试日志到 `~/.miaocr/run.log`（见 `logging.rs`）。平时关着，排查问题时才打开。
+    #[serde(default)]
+    pub debug_log: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            selected_backend: None,
+            baidu_token: String::new(),
+            baidu_model: String::new(),
+            baidu_use_orientation: false,
+            baidu_use_unwarping: false,
+            baidu_use_chart: false,
+            theme: None,
+            threads: 0,
+            output_dir: None,
+            sidebar_collapsed: false,
+            close_to_tray: default_true(),
+            hotkey: default_hotkey(),
+            debug_log: false,
+        }
+    }
 }
 
 impl AppSettings {
@@ -112,6 +149,16 @@ impl AppSettings {
             }
             Err(e) => crate::logging::safe_eprint(&format!("[config] 序列化 settings 失败: {e}")),
         }
+    }
+
+    /// 解析后的截图识别快捷键；不启用或写法不认识时是 `None`。
+    /// 空串（旧配置）回落到默认快捷键。
+    pub fn hotkey(&self) -> Option<crate::tray::Hotkey> {
+        let text = self.hotkey.trim();
+        if text.is_empty() {
+            return crate::tray::parse_hotkey(crate::tray::DEFAULT_HOTKEY);
+        }
+        crate::tray::parse_hotkey(text)
     }
 
     /// 百度云端模型：空值回落到默认模型。
@@ -192,7 +239,15 @@ impl Default for AgentConfig {
 }
 
 impl AgentConfig {
+    /// 环境变量 `MIAOCR_LLM_MOCK` 非空时不读文件，直接用不联网的模拟接口
+    ///（地址以 `mock://` 开头），用来在没有 API Key 的机器上走通「问 AI」和翻译的界面。
     pub fn load() -> Self {
+        if std::env::var_os("MIAOCR_LLM_MOCK").is_some_and(|value| !value.is_empty()) {
+            return Self {
+                base_url: "mock://env".into(),
+                ..Self::default()
+            };
+        }
         let path = data_dir().join("agent_config.json");
         std::fs::read_to_string(&path)
             .ok()
@@ -241,6 +296,19 @@ mod tests {
         assert_eq!(s.theme(), ThemeSetting::System);
         assert_eq!(s.threads, 0);
         assert!(!s.sidebar_collapsed);
+        assert!(s.close_to_tray, "缩到托盘默认开着");
+        assert_eq!(s.hotkey(), crate::tray::parse_hotkey(crate::tray::DEFAULT_HOTKEY));
+        assert_eq!(
+            AppSettings { hotkey: "off".into(), ..Default::default() }.hotkey(),
+            None
+        );
+        assert_eq!(
+            AppSettings { hotkey: "F2".into(), ..Default::default() }.hotkey(),
+            crate::tray::parse_hotkey("F2")
+        );
+        assert!(!s.debug_log, "调试日志默认关着");
+        let on: AppSettings = serde_json::from_str(r#"{"debug_log":true}"#).unwrap();
+        assert!(on.debug_log, "打开了就记住，下次启动还生效");
     }
 
     #[test]

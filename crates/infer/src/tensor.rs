@@ -47,7 +47,7 @@ pub fn run_f32_multi(
 ) -> Result<Vec<(Shape, Vec<f32>)>> {
     let results = session
         .run(ort::inputs![input_name => input])
-        .map_err(|e| anyhow!("模型推理失败: {e}"))?;
+        .map_err(crate::run_error)?;
     outputs
         .iter()
         .map(|&index| {
@@ -109,7 +109,7 @@ pub fn run_named(
         .into_iter()
         .map(|(name, input)| (name.to_string(), input.into_value()))
         .collect();
-    let outputs = session.run(map).map_err(|e| anyhow!("模型推理失败: {e}"))?;
+    let outputs = session.run(map).map_err(crate::run_error)?;
     if output >= outputs.len() {
         return Err(anyhow!(
             "模型只有 {} 个输出，取不到第 {output} 个",

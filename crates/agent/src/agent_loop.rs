@@ -2,6 +2,27 @@
 
 use crate::{render, SystemPrompt, ToolRegistry};
 use llm::{ChatMessage, ChatRequest, LlmClient};
+use serde_json::Value;
+
+/// 一轮对话被用户叫停时返回的错误内容。
+pub const CANCELLED: &str = "__cancelled__";
+
+/// 一轮对话的观察者：界面用它显示「正在调用哪个工具」，也可以中途叫停。
+pub trait TurnObserver: Send + Sync {
+    /// 模型请求调用一个工具，执行之前。
+    fn on_tool_call(&self, _name: &str, _args: &Value) {}
+    /// 工具执行完了（失败也算，`result` 以 `error:` 开头）。
+    fn on_tool_result(&self, _name: &str, _result: &str) {}
+    /// 返回 true 表示用户要求停止。每次调模型、每个工具执行之前都会检查。
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// 什么都不做的观察者。
+struct NoObserve;
+
+impl TurnObserver for NoObserve {}
 
 /// 一个 Agent：持有系统提示词组装器与 LLM 客户端。
 pub struct Agent<'a> {
@@ -70,6 +91,21 @@ impl<'a> Agent<'a> {
         registry: &ToolRegistry,
         runtime_context: Option<&str>,
     ) -> Result<String, String> {
+        self.run_turn_observed(history, user_msg, model, registry, runtime_context, &NoObserve)
+    }
+
+    /// 同 [`Self::run_turn`]，另外把途中的工具调用报告给 `observer`，
+    /// 并在它要求停止时以 [`CANCELLED`] 结束。出错或被叫停时 `history` 里
+    /// 已经写进去的半截消息不会回滚，调用方想保留干净的旧会话就传克隆。
+    pub fn run_turn_observed(
+        &self,
+        history: &mut Vec<ChatMessage>,
+        user_msg: &str,
+        model: &str,
+        registry: &ToolRegistry,
+        runtime_context: Option<&str>,
+        observer: &dyn TurnObserver,
+    ) -> Result<String, String> {
         let system = self.render_system()?;
         let user_content = match runtime_context {
             Some(ctx) if !ctx.is_empty() => format!("{ctx}\n\n{user_msg}"),
@@ -81,6 +117,9 @@ impl<'a> Agent<'a> {
 
         let tools = registry.to_openai_tools();
         for _ in 0..8 {
+            if observer.cancelled() {
+                return Err(CANCELLED.to_string());
+            }
             let mut messages = Vec::with_capacity(history.len() + 1);
             messages.push(ChatMessage::new("system", system.clone()));
             messages.extend(history.iter().cloned());
@@ -99,11 +138,16 @@ impl<'a> Agent<'a> {
             let tool_calls = resp.tool_calls;
             history.push(ChatMessage::assistant_with_tool_calls(tool_calls.clone()));
             for tc in &tool_calls {
-                let args: serde_json::Value =
+                if observer.cancelled() {
+                    return Err(CANCELLED.to_string());
+                }
+                let args: Value =
                     serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
+                observer.on_tool_call(&tc.name, &args);
                 let result = registry
                     .execute(&tc.name, args)
                     .unwrap_or_else(|e| format!("error: {e}"));
+                observer.on_tool_result(&tc.name, &result);
                 history.push(ChatMessage::tool_result(tc.id.clone(), result));
             }
         }
@@ -259,5 +303,92 @@ mod tests {
             .messages
             .iter()
             .any(|m| m.role == "tool" && m.content == "hi"));
+    }
+
+    /// 记录工具调用的观察者，并在看到第一个工具之后要求停止。
+    struct StopAfterFirstTool {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TurnObserver for StopAfterFirstTool {
+        fn on_tool_call(&self, name: &str, _args: &Value) {
+            self.calls.lock().unwrap().push(name.to_string());
+        }
+        fn cancelled(&self) -> bool {
+            !self.calls.lock().unwrap().is_empty()
+        }
+    }
+
+    #[test]
+    fn observer_sees_tool_calls_and_can_stop_the_turn() {
+        let mut sp = SystemPrompt::new();
+        sp.add_section(PromptSection::new("agent:identity", -100, "You are Mia."))
+            .unwrap();
+        // 第一轮请求工具，第二轮本该给出最终回复
+        let client = ScriptedClient::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "echo".into(),
+                    arguments: r#"{"text":"hi"}"#.into(),
+                }],
+            },
+            ChatResponse {
+                content: "never reached".into(),
+                tool_calls: Vec::new(),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(EchoTool));
+        let agent = Agent::new(sp, &client);
+        let observer = StopAfterFirstTool {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let mut history = Vec::new();
+        let err = agent
+            .run_turn_observed(
+                &mut history,
+                "use echo",
+                "test-model",
+                &registry,
+                None,
+                &observer,
+            )
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(*observer.calls.lock().unwrap(), vec!["echo"]);
+        // 第一个工具照常执行并记进历史，但模型不会被再问一次
+        assert!(history.iter().any(|m| m.role == "tool" && m.content == "hi"));
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn observer_can_stop_before_the_first_request() {
+        struct Stop;
+        impl TurnObserver for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+        }
+        let mut sp = SystemPrompt::new();
+        sp.add_section(PromptSection::new("agent:identity", -100, "You are Mia."))
+            .unwrap();
+        let client = CaptureClient::new("unused");
+        let agent = Agent::new(sp, &client);
+        let mut history = Vec::new();
+        let err = agent
+            .run_turn_observed(
+                &mut history,
+                "hello",
+                "test-model",
+                &ToolRegistry::new(),
+                None,
+                &Stop,
+            )
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(client.last_request().is_none());
     }
 }

@@ -1,6 +1,6 @@
-// 无条件 GUI 子系统：debug 构建也不弹终端。日志与 panic 全走文件
-//（logging::safe_eprint → ~/.miaocr/run.log，panic hook → panic.log），
-// 开发时 tail -f ~/.miaocr/run.log 即可看实时输出。
+// 无条件 GUI 子系统：debug 构建也不弹终端。日志与 panic 全走文件，而且默认不记日志：
+// 排查问题时用 `--log`（或环境变量 MIAOCR_LOG=1、设置里的「记录调试日志」）打开，
+// 写到 ~/.miaocr/run.log，tail -f 就能看实时输出；panic 始终写 panic.log。
 #![windows_subsystem = "windows"]
 
 //! 喵Agent 的 GPUI 前端入口（gpui-kit 0.13）。
@@ -29,10 +29,12 @@ mod ocr_worker;
 mod overlay;
 mod pages;
 mod platform;
+mod popup;
 #[cfg(target_os = "windows")]
 mod region_picker;
 mod settings;
 mod settings_page;
+mod tray;
 mod win_top;
 mod workbench;
 mod worker;
@@ -46,7 +48,22 @@ use settings::AppSettings;
 fn main() {
     logging::install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
+    // 调试日志默认不记。要不要记在第一条日志之前定下来（--log / MIAOCR_LOG / 设置里的开关）。
+    logging::set_enabled(logging::requested(&args));
+    // gpui 内部的报错只走 log 门面，接进同一个开关里
+    logging::install_dependency_logger();
     let probe = args.iter().any(|a| a == "--probe");
+    // --no-focus：窗口照常打开，但不抢前台的焦点（后台启动、脚本验证时用）
+    let no_focus = args.iter().any(|a| a == "--no-focus");
+    // --popup <文字>：调试用，启动后弹一个显示这段文字的结果浮窗
+    // --snip：调试用，启动后直接走一遍截图识别（配合 MIAOCR_SNIP_REGION 给定区域）
+    let snip = args.iter().any(|a| a == "--snip");
+    let popup_text = args
+        .iter()
+        .position(|a| a == "--popup")
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+        .filter(|text| !text.is_empty());
     let route = start_route(&args);
     let files = start_files(&args);
     tlog(&format!(
@@ -63,14 +80,20 @@ fn main() {
             let jobs = spawn_ocr_worker();
 
             // 心跳：前台执行器要是被卡住，run.log 里的心跳会先停。
-            cx.spawn(async move |_cx: &mut AsyncApp| {
-                let t0 = std::time::Instant::now();
-                loop {
-                    Timer::after(Duration::from_millis(300)).await;
-                    logging::safe_eprint(&format!("[hb +{:?}ms] heartbeat", t0.elapsed().as_millis()));
-                }
-            })
-            .detach();
+            // 只在记调试日志时跑，平时不为它每 300 毫秒醒一次。
+            if logging::enabled() {
+                cx.spawn(async move |_cx: &mut AsyncApp| {
+                    let t0 = std::time::Instant::now();
+                    loop {
+                        Timer::after(Duration::from_millis(300)).await;
+                        logging::safe_eprint(&format!(
+                            "[hb +{:?}ms] heartbeat",
+                            t0.elapsed().as_millis()
+                        ));
+                    }
+                })
+                .detach();
+            }
 
             if probe {
                 run_probe(cx);
@@ -96,6 +119,9 @@ fn main() {
                     .unwrap_or_else(default_backend),
             );
             infer::init(settings.read(cx).threads_or_default());
+            if let Some(device) = infer::apply_env_device() {
+                tlog(&format!("推理设备：{}（MIAOCR_DEVICE）", device.label()));
+            }
             let start_files = files.clone();
 
             gpui_kit::init(cx);
@@ -112,12 +138,34 @@ fn main() {
                         cx,
                     ))),
                     window_min_size: Some(size(px(880.0), px(600.0))),
+                    focus: !no_focus,
                     ..TitleBar::window_options()
                 },
                 cx,
                 move |window, cx| {
                     window.set_window_title("喵Agent");
                     app::apply_theme(theme, window, cx);
+                    // 点关闭：开着「缩到托盘」且托盘在，就把窗口藏起来（任务栏上也不留），
+                    // 程序留在托盘里；从托盘菜单或结果浮窗再把它叫回来
+                    window.on_window_should_close(cx, {
+                        let settings = settings.clone();
+                        move |window, cx| {
+                            let settings = settings.read(cx);
+                            let hotkey = settings
+                                .hotkey()
+                                .map(|hotkey| format!("按 {hotkey} 随时截图识别。"))
+                                .unwrap_or_default();
+                            if settings.close_to_tray && tray::running() {
+                                win_top::hide(window);
+                                tray::notify(&format!(
+                                    "喵Agent 还在托盘里运行。{hotkey}右键托盘图标可以退出。"
+                                ));
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    });
                     let shell = cx.new(|cx| {
                         AppShell::new(window, jobs.clone(), settings.clone(), route.clone(), cx)
                     });
@@ -125,12 +173,32 @@ fn main() {
                     if !start_files.is_empty() {
                         shell.update(cx, |shell, cx| shell.open_files(start_files.clone(), cx));
                     }
+                    if snip {
+                        let shell = shell.clone();
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            Timer::after(Duration::from_millis(1200)).await;
+                            let _ = shell.update(cx, |shell, cx| shell.snip(cx));
+                        })
+                        .detach();
+                    }
                     shell
                 },
             )
             // gpui-kit 0.13：open_window 异步开窗，Task 必须 detach，否则会被当作取消。
             .detach_and_log_err(cx);
-            cx.activate(true);
+            if !no_focus {
+                cx.activate(true);
+            }
+            if let Some(text) = popup_text {
+                // 调试：等主窗口画出来再弹浮窗，免得位置算到还没就绪的显示器信息上
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    Timer::after(Duration::from_millis(800)).await;
+                    let _ = cx.update(|cx| {
+                        popup::show(text, popup::PopupKind::Text, None, !no_focus, cx)
+                    });
+                })
+                .detach();
+            }
         });
 }
 
@@ -145,6 +213,7 @@ fn start_route(args: &[String]) -> Route {
     match args.get(index + 1).map(String::as_str) {
         Some("models") => Route::Models,
         Some("settings") => Route::Settings,
+        Some("chat") => Route::Chat,
         Some("home") | None => Route::Home,
         Some(id) => match apps::get(id) {
             Some(app) => Route::Tool(app.meta().id),
@@ -170,6 +239,7 @@ fn route_label(route: &Route) -> &'static str {
     match route {
         Route::Home => "home",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
+        Route::Chat => "chat",
         Route::Models => "models",
         Route::Settings => "settings",
     }
