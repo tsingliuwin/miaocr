@@ -33,7 +33,7 @@ use gpui_kit::*;
 use llm::ChatMessage;
 use smol::Timer;
 
-use crate::agent_bridge::{self, AgentContext, ChatEvent};
+use crate::agent_bridge::{self, ChatEvent};
 use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
 use crate::settings::AgentConfig;
@@ -115,8 +115,6 @@ pub struct ChatPage {
     config: AgentConfig,
     /// 接口设置文件的修改时间，变了就重新读。
     config_mtime: Option<SystemTime>,
-    /// 从文字识别页附上来的识别文字。
-    context: Option<String>,
     /// 下一次渲染时滚到最底下、清空输入框。
     follow_tail: bool,
     clear_input: bool,
@@ -169,7 +167,6 @@ impl ChatPage {
             cancel: Arc::new(AtomicBool::new(false)),
             config_mtime: config_mtime(),
             config,
-            context: None,
             follow_tail: false,
             clear_input: false,
             send_requested: false,
@@ -224,12 +221,6 @@ impl ChatPage {
         self.with_shell(cx, |shell, cx| shell.open_settings(window, cx));
     }
 
-    /// 附上一段识别文字作为这一轮对话的上下文；传 `None` 取消。
-    pub(crate) fn set_context(&mut self, text: Option<String>, cx: &mut Context<Self>) {
-        self.context = text.filter(|t| !t.trim().is_empty());
-        cx.notify();
-    }
-
     /// 发送一条消息：输入框里的，或者点示例填进来的。
     pub(crate) fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
@@ -253,16 +244,11 @@ impl ChatPage {
         let config = self.config.clone();
         // 历史用克隆：这一轮失败时界面上的旧对话还留着，下一轮照样能接着问
         let history = self.history.clone();
-        let context = self.context.clone();
         let (tx, rx) = smol::channel::unbounded::<ChatEvent>();
         let spawned = std::thread::Builder::new().name("app-chat".into()).spawn(move || {
-            let ctx = context.map(|ocr_text| AgentContext {
-                ocr_text,
-                ..AgentContext::default()
-            });
             let mut finished = false;
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                agent_bridge::chat_turn(&config, ctx.as_ref(), &text, history, cancel, tx.clone());
+                agent_bridge::chat_turn(&config, None, &text, history, cancel, tx.clone());
                 finished = true;
             }));
             if !finished {
@@ -391,7 +377,6 @@ impl ChatPage {
         tools::abort_app_tool();
         self.entries.clear();
         self.history.clear();
-        self.context = None;
         self.busy = false;
         // 还在跑的那一轮之后发出的事件都作废
         self.turn += 1;
@@ -400,11 +385,6 @@ impl ChatPage {
         // 上一段对话里的语音不再放
         self.playing = None;
         self.play_generation += 1;
-        cx.notify();
-    }
-
-    fn detach_context(&mut self, cx: &mut Context<Self>) {
-        self.context = None;
         cx.notify();
     }
 
@@ -639,7 +619,7 @@ impl ChatPage {
                     .compact()
                     .icon(IconName::Plus)
                     .label("新对话")
-                    .disabled(self.entries.is_empty() && self.context.is_none())
+                    .disabled(self.entries.is_empty())
                     .on_click(cx.listener(|this, _ev, _w, cx| this.new_conversation(cx))),
             )
             .into_any_element()
@@ -668,39 +648,6 @@ impl ChatPage {
                     .compact()
                     .label("去设置")
                     .on_click(cx.listener(|this, _ev, window, cx| this.open_settings(window, cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_context_banner(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let chars = self
-            .context
-            .as_deref()
-            .map(|t| t.chars().count())
-            .unwrap_or(0);
-        h_flex()
-            .w_full()
-            .justify_center()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .p_1p5()
-                    .px_3()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(Icon::new(IconName::ScanText).size_3())
-                    .child(format!("已附上识别文字（{chars} 字），提问时会一起交给模型"))
-                    .child(
-                        div()
-                            .id("chat-detach")
-                            .cursor_pointer()
-                            .child(Icon::new(IconName::X).size_3())
-                            .on_click(cx.listener(|this, _ev, _w, cx| this.detach_context(cx))),
-                    ),
             )
             .into_any_element()
     }
@@ -979,9 +926,6 @@ impl Render for ChatPage {
         } else {
             if !self.configured() {
                 list = list.child(self.render_setup_banner(cx));
-            }
-            if self.context.is_some() {
-                list = list.child(self.render_context_banner(cx));
             }
             for (index, entry) in self.entries.iter().enumerate() {
                 list = list.child(self.render_entry(index, entry, cx));

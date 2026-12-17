@@ -387,7 +387,7 @@ tray.rs：独立线程里一个看不见的窗口，Shell_NotifyIconW 放图标�
   托盘和这一整套「藏起来 / 显示回来」都是自研的过渡实现：gpui-kit、gpui-component 目前都没有这些能力。
   以后组件提供了就换成组件，把 `tray.rs` / `win_top.rs` 里对应的部分删掉，在那之前不在自研实现上加新功能。
 - 结果浮窗（`popup.rs`）是独立的 `WindowKind::PopUp` 窗口：贴着选区放（下面放不下放上面），同一时间只留一个；
-  复制、问 AI（叫回主窗口并带上文字）、Esc 关闭。选区坐标是物理像素，窗口位置要逻辑像素，
+  复制、Esc 关闭。选区坐标是物理像素，窗口位置要逻辑像素，
   中间按 `platform::monitor_of` 查到的显示器缩放换算。
 - 快捷键在设置弹窗「通用」页的「快捷键」分组里下拉选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
   被别的程序占用时弹一条浮出的通知（右上角，5 秒后自动消失；`AppShell::toast_error`）。

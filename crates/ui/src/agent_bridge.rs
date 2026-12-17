@@ -156,7 +156,7 @@ fn assemble(ctx: &AgentContext, config: &AgentConfig) -> Result<(SystemPrompt, T
 
 fn config_error(config: &AgentConfig) -> Option<String> {
     if !is_mock(config) && config.api_key.trim().is_empty() {
-        Some("还没有配置大模型接口：请到「设置 → 问 AI」里填好 API Key".to_string())
+        Some("还没有配置大模型接口：请到「设置 → 模型」里填好 API Key".to_string())
     } else {
         None
     }

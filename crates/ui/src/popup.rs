@@ -1,5 +1,5 @@
 //! 截图识别的结果浮窗：一小块无边框窗口贴着选区弹出来，里面是识别到的文字，
-//! 底下一排按钮：复制、问 AI、关闭。Esc 关闭。
+//! 底下一排按钮：复制、关闭。Esc 关闭。
 //!
 //! 它是独立于主窗口的另一个窗口（主窗口缩在托盘里时也能弹出来）。
 //! 同一时间只保留一个：新的结果来了，旧的那个先关掉。
@@ -154,16 +154,6 @@ impl ResultPopup {
         cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
         window.remove_window();
     }
-
-    /// 带着这段文字去「问 AI」：主窗口缩在托盘里的话先把它叫出来。
-    fn ask_ai(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.text.clone();
-        window.remove_window();
-        let Some(shell) = crate::app::AppShell::global() else {
-            return;
-        };
-        shell.update(cx, |shell, cx| shell.reveal_and_ask_ai(Some(text), cx));
-    }
 }
 
 impl Render for ResultPopup {
@@ -211,27 +201,16 @@ impl Render for ResultPopup {
                 .child("Esc 关闭"),
         );
         if is_text {
-            actions = actions
-                .child(
-                    Button::new("popup-ask-ai")
-                        .outline()
-                        .compact()
-                        .icon(IconName::Sparkles)
-                        .label("问 AI")
-                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                            this.ask_ai(window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("popup-copy")
-                        .primary()
-                        .compact()
-                        .icon(IconName::Copy)
-                        .label("复制")
-                        .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
-                            this.copy(window, cx)
-                        })),
-                );
+            actions = actions.child(
+                Button::new("popup-copy")
+                    .primary()
+                    .compact()
+                    .icon(IconName::Copy)
+                    .label("复制")
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        this.copy(window, cx)
+                    })),
+            );
         } else {
             actions = actions.child(
                 Button::new("popup-close")

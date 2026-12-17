@@ -22,7 +22,7 @@ use image::DynamicImage;
 use smol::Timer;
 use vision::{BackendType, InstallState};
 
-use crate::app::{h_flex, v_flex, AppShell};
+use crate::app::{h_flex, v_flex};
 use crate::logging::tlog;
 use crate::mac_perm;
 use crate::ocr_worker::{OcrJob, Region};
@@ -140,8 +140,6 @@ pub struct OcrPage {
     drag_over: Option<Instant>,
     /// 页脚的临时提示与出现时间。
     hint: Option<(String, Instant)>,
-    /// 根视图，用来点「问 AI」时跳到对话页。
-    shell: Option<WeakEntity<AppShell>>,
 }
 
 /// 把 `x,y,w,h` 这样的文字解析成屏幕区域（调试参数用）。
@@ -223,25 +221,6 @@ impl OcrPage {
             next_id: 0,
             drag_over: None,
             hint: None,
-            shell: None,
-        }
-    }
-
-    pub(crate) fn attach_shell(&mut self, shell: WeakEntity<AppShell>) {
-        self.shell = Some(shell);
-    }
-
-    /// 带着当前的识别文字去「问 AI」：选中的图片条目优先，其次是实时识别的结果。
-    fn ask_ai(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .selected
-            .and_then(|id| self.items.iter().find(|item| item.id == id))
-            .map(|item| item.text.clone())
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| self.live.text.clone());
-        let text = (!text.trim().is_empty()).then_some(text);
-        if let Some(shell) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
-            shell.update(cx, |shell, cx| shell.ask_ai(text, cx));
         }
     }
 
@@ -1481,29 +1460,11 @@ impl Render for OcrPage {
         self.sync_modelhub();
         self.ensure_backend(window, cx);
 
-        let has_text = self
-            .selected
-            .and_then(|id| self.items.iter().find(|item| item.id == id))
-            .map(|item| !item.text.trim().is_empty())
-            .unwrap_or(!self.live.text.trim().is_empty());
         let header = page_header(
             "文字识别",
             "框选屏幕区域持续识别，或把图片拖进来批量识别",
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new("ocr-ask-ai")
-                        .outline()
-                        .compact()
-                        .icon(IconName::Sparkles)
-                        .label("问 AI")
-                        .tooltip(if has_text {
-                            "带着识别到的文字去对话"
-                        } else {
-                            "去对话"
-                        })
-                        .on_click(cx.listener(|this, _ev, _w, cx| this.ask_ai(cx))),
-                )
                 .child(self.render_engine_picker(cx))
                 .into_any_element(),
             cx,

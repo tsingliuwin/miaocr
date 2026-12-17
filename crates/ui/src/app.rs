@@ -178,7 +178,6 @@ impl AppShell {
             hotkey_applied: None,
         };
         let weak = cx.entity().downgrade();
-        shell.ocr.update(cx, |page, _| page.attach_shell(weak.clone()));
         shell.chat.update(cx, |page, _| page.attach_shell(weak.clone()));
         shell
             .settings_page
@@ -313,12 +312,6 @@ impl AppShell {
         SettingsPage::open(&self.settings_page, window, cx);
     }
 
-    /// 去首页（对话页）；`text` 是要附上的识别文字（没有就只是跳过去）。
-    pub(crate) fn ask_ai(&mut self, text: Option<String>, cx: &mut Context<Self>) {
-        self.chat.update(cx, |page, cx| page.set_context(text, cx));
-        self.navigate(Route::Home, cx);
-    }
-
     /// 调试用（启动参数 `--ask`）：去首页，把这句话直接发出去。
     pub(crate) fn ask_and_send(&mut self, text: String, cx: &mut Context<Self>) {
         self.navigate(Route::Home, cx);
@@ -392,13 +385,6 @@ impl AppShell {
             })
             .detach();
         });
-    }
-
-    /// 把主窗口叫到前台，再去「问 AI」。`text` 是要附上的识别文字。
-    pub(crate) fn reveal_and_ask_ai(&mut self, text: Option<String>, cx: &mut Context<Self>) {
-        // 先跳页面、后叫回窗口：`reveal` 要把帧回调注册在本次更新的最后（原因见它的注释）
-        self.ask_ai(text, cx);
-        self.reveal(cx);
     }
 
     /// 截图识别：框选一块屏幕，识别后在选区旁弹出结果。
