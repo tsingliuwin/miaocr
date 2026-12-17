@@ -5,18 +5,19 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// 一次工具调用（LLM 发出）。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
 }
 
-/// 一条对话消息。
-#[derive(Clone, Debug, Default)]
+/// 一条对话消息。能存成 JSON：界面把交给模型的历史记进会话文件，下次启动接着聊。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,

@@ -5,6 +5,7 @@
 //! `miaocr-cli` 执行，和别的 agent 走同一条路径）。途中的工具调用逐条显示，可以随时停；
 //! 工具产出的语音、图片直接摆在对话里（能放、能点开看），不用自己去文件夹里找。
 //! 对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
+//! 每一轮都记进会话文件（`crate::session`），启动时把上一次的对话找回来。
 //! 把文件拖到这一页上，会交给能处理它的工具页（和以前首页的投放区一样）。
 
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent::{Artifact, ArtifactKind};
-use audio::{Pcm, Playback};
+use audio::Pcm;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -36,8 +37,9 @@ use smol::Timer;
 use crate::agent_bridge::{self, ChatEvent};
 use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
+use crate::session::{self, NoticeKind, Record, ToolEnd};
 use crate::settings::AgentConfig;
-use crate::workbench::{audio_card, file_card, image_card};
+use crate::workbench::{audio_card, file_card, image_card, AudioHost, AudioPlayer, WAVE_BUCKETS};
 
 /// 轮询间隔：看一眼接口设置文件有没有改。
 const TICK: Duration = Duration::from_millis(500);
@@ -45,14 +47,12 @@ const TICK: Duration = Duration::from_millis(500);
 const LIST_WIDTH: f32 = 840.;
 /// 拖着文件在页面上方时的高亮，这么久没有新的拖动事件就收掉（拖离时没有事件）。
 const DRAG_OVER: Duration = Duration::from_millis(400);
-/// 音频卡的波形分多少段。
-const WAVE_BUCKETS: usize = 160;
 /// 图片卡缩略图的最长边（像素）。卡片里显示最长 360，留一倍余量给高分屏。
 const PREVIEW_EDGE: u32 = 720;
-/// 放音的时候进度多久刷新一次。
-const PLAY_TICK: Duration = Duration::from_millis(100);
 /// 离最底下不到这么多像素，就算用户停在底部：卡片加载完把内容顶高之后可以接着跟。
 const TAIL_SLACK: f32 = 8.;
+/// 恢复会话时，最后一轮没有答完（程序在回答之前被关）就补上这一句。
+const UNFINISHED: &str = "上一轮没有答完（程序在回答之前被关闭），可以接着问";
 /// 点一下就能发出去的几个例子。
 const EXAMPLES: &[&str] = &[
     "我屏幕左上角现在写了什么？",
@@ -68,6 +68,16 @@ enum ToolState {
     Failed,
     /// 被用户点了「停止」：不算出错，用灰色标。
     Stopped,
+}
+
+impl From<ToolEnd> for ToolState {
+    fn from(end: ToolEnd) -> Self {
+        match end {
+            ToolEnd::Done => Self::Done,
+            ToolEnd::Failed => Self::Failed,
+            ToolEnd::Stopped => Self::Stopped,
+        }
+    }
 }
 
 /// 消息列表里的一条。
@@ -92,13 +102,6 @@ enum Preview {
     Audio { pcm: Arc<Pcm>, peaks: Arc<Vec<f32>> },
 }
 
-/// 正在放的那条音频：在哪一条消息的哪个产出上，以及播放句柄（放完或者丢掉时自动停）。
-struct Playing {
-    entry: usize,
-    artifact: usize,
-    playback: Playback,
-}
-
 /// 播放出错的那类浮出通知：同一种只留一条。
 struct PlayError;
 
@@ -110,6 +113,8 @@ pub struct ChatPage {
     scroll: ScrollHandle,
     /// 交给模型的会话历史（不含系统提示词）。
     history: Vec<ChatMessage>,
+    /// 这一轮对话记在哪个会话文件里；新开对话之后、发第一句之前是 `None`（空对话不落盘）。
+    session: Option<session::SessionWriter>,
     busy: bool,
     cancel: Arc<AtomicBool>,
     config: AgentConfig,
@@ -126,12 +131,22 @@ pub struct ChatPage {
     drag_over: Option<Instant>,
     /// 工具产出的缩略图、波形，按文件路径缓存。
     previews: HashMap<PathBuf, Preview>,
-    /// 正在放的那条音频；同一时间只放一段。
-    playing: Option<Playing>,
-    /// 每点一次播放加一：等播放设备的那一小会儿里用户可能改了主意，用得上。
-    play_generation: u64,
+    /// 正在放的那条音频；同一时间只放一段。键是（消息序号，产出序号）。
+    player: AudioPlayer<(usize, usize)>,
     /// 窗口句柄：播放出错时弹通知用。
     window: Option<AnyWindowHandle>,
+}
+
+impl AudioHost for ChatPage {
+    type Key = (usize, usize);
+
+    fn player(&mut self) -> &mut AudioPlayer<(usize, usize)> {
+        &mut self.player
+    }
+
+    fn playback_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.toast(format!("无法播放：{message}"), cx);
+    }
 }
 
 impl ChatPage {
@@ -157,12 +172,13 @@ impl ChatPage {
         )
         .detach();
         let config = AgentConfig::load();
-        let page = Self {
+        let mut page = Self {
             shell: None,
             input,
             scroll: ScrollHandle::new(),
             entries: Vec::new(),
             history: Vec::new(),
+            session: None,
             busy: false,
             cancel: Arc::new(AtomicBool::new(false)),
             config_mtime: config_mtime(),
@@ -173,10 +189,10 @@ impl ChatPage {
             turn: 0,
             drag_over: None,
             previews: HashMap::new(),
-            playing: None,
-            play_generation: 0,
+            player: AudioPlayer::default(),
             window: None,
         };
+        page.restore(cx);
         cx.spawn(async move |this, cx| loop {
             Timer::after(TICK).await;
             if this.update(cx, |this, cx| this.tick(cx)).is_err() {
@@ -198,6 +214,84 @@ impl ChatPage {
             self.config_mtime = mtime;
             self.config = AgentConfig::load();
             cx.notify();
+        }
+    }
+
+    // ── 会话记录 ───────────────────────────────────────────────────────────
+
+    /// 启动时把上一次的对话找回来：消息列表按会话文件里的记录重放，交给模型的历史也接上，
+    /// 并且接着写进同一个文件（之后工具产出的文件名还带着同一个会话 id）。
+    fn restore(&mut self, cx: &mut Context<Self>) {
+        let data_dir = crate::settings::data_dir();
+        let Some(loaded) = session::load_latest(&data_dir) else {
+            return;
+        };
+        if loaded.records.is_empty() {
+            return;
+        }
+        if loaded.damaged > 0 {
+            tlog(&format!(
+                "chat: 会话 {} 里有 {} 行读不懂，跳过了",
+                loaded.id, loaded.damaged
+            ));
+        }
+        let (entries, unfinished) = replay(&loaded.records);
+        self.history = session::history_of(&loaded.records);
+        self.entries = entries;
+        if unfinished {
+            tlog("chat: 上一次的最后一轮没有答完");
+        }
+        match session::SessionWriter::open(&data_dir, &loaded.id, loaded.torn_tail) {
+            Ok(writer) => {
+                tools::set_session(Some(writer.id().to_string()));
+                self.session = Some(writer);
+            }
+            Err(e) => tlog(&format!("chat: 会话文件接不上，这一轮不记录：{e}")),
+        }
+        // 卡片要用的缩略图、波形在后台解码；还原出来的对话直接停在最底下
+        let artifacts: Vec<Artifact> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool { artifacts, .. } => Some(artifacts.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        for artifact in &artifacts {
+            self.load_preview(artifact, cx);
+        }
+        self.follow_tail = true;
+        tlog(&format!(
+            "chat: 恢复了会话 {}，{} 条",
+            loaded.id,
+            self.entries.len()
+        ));
+    }
+
+    /// 发第一句话时开一个会话：会话 id 是现在的时刻，之后工具产出的文件名以它开头。
+    fn ensure_session(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        match session::SessionWriter::create(&crate::settings::data_dir(), &self.config.model) {
+            Ok(writer) => {
+                tlog(&format!("chat: 新会话 {}", writer.id()));
+                tools::set_session(Some(writer.id().to_string()));
+                self.session = Some(writer);
+            }
+            Err(e) => tlog(&format!("chat: 建不了会话文件，这一轮不记录：{e}")),
+        }
+    }
+
+    /// 往会话文件里记一条。写不进去只在日志里说一声，对话照常进行。
+    fn record(&mut self, record: Record) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if let Err(e) = session.append(&record) {
+            tlog(&format!("chat: 会话记录写不进去：{e}"));
         }
     }
 
@@ -231,6 +325,8 @@ impl ChatPage {
         self.clear_input = true;
         self.follow_tail = true;
         self.entries.push(Entry::User(text.clone()));
+        self.ensure_session();
+        self.record(Record::User { text: text.clone() });
         self.entries.push(Entry::Assistant {
             text: String::new(),
             pending: true,
@@ -263,7 +359,12 @@ impl ChatPage {
             // 「正在思考」那条换成错误提示
             self.busy = false;
             self.entries.pop();
-            self.entries.push(Entry::Error(format!("无法启动对话线程：{e}")));
+            let message = format!("无法启动对话线程：{e}");
+            self.entries.push(Entry::Error(message.clone()));
+            self.record(Record::Notice {
+                kind: NoticeKind::Error,
+                text: message,
+            });
             tlog(&format!("chat: 无法启动线程 {e}"));
         } else {
             cx.spawn(async move |this, cx| {
@@ -299,18 +400,19 @@ impl ChatPage {
                 self.entries.insert(
                     at,
                     Entry::Tool {
-                        name,
-                        detail,
+                        name: name.clone(),
+                        detail: detail.clone(),
                         state: ToolState::Running,
                         artifacts: Vec::new(),
                     },
                 );
+                self.record(Record::ToolCall { name, detail });
             }
             ChatEvent::ToolResult { name, ok, cancelled, artifacts } => {
-                let state = match (ok, cancelled) {
-                    (true, _) => ToolState::Done,
-                    (false, true) => ToolState::Stopped,
-                    (false, false) => ToolState::Failed,
+                let (state, end) = match (ok, cancelled) {
+                    (true, _) => (ToolState::Done, ToolEnd::Done),
+                    (false, true) => (ToolState::Stopped, ToolEnd::Stopped),
+                    (false, false) => (ToolState::Failed, ToolEnd::Failed),
                 };
                 // 改最后一条同名的、还在跑的记录
                 for entry in self.entries.iter_mut().rev() {
@@ -322,6 +424,11 @@ impl ChatPage {
                         }
                     }
                 }
+                self.record(Record::ToolResult {
+                    name,
+                    state: end,
+                    artifacts: artifacts.clone(),
+                });
                 // 卡片要用的缩略图、波形先在后台解码好
                 for artifact in &artifacts {
                     self.load_preview(artifact, cx);
@@ -329,27 +436,40 @@ impl ChatPage {
             }
             ChatEvent::Finished { answer, stopped } => {
                 self.busy = false;
-                if let Some(Entry::Assistant { pending, .. }) = self.entries.last_mut() {
-                    if *pending {
-                        let replacement = match answer {
-                            Ok((text, history)) => {
-                                self.history = history;
-                                let text = if text.trim().is_empty() {
-                                    "（模型没有返回内容）".to_string()
-                                } else {
-                                    text
-                                };
-                                Some(Entry::Assistant { text, pending: false })
-                            }
-                            Err(message) => Some(if stopped {
+                if matches!(self.entries.last(), Some(Entry::Assistant { pending: true, .. })) {
+                    let replacement = match answer {
+                        Ok((text, history)) => {
+                            // 只记这一轮新加进历史的消息（对话太长、最早的被丢掉时整份记）
+                            let update = session::history_update(&self.history, &history);
+                            self.history = history;
+                            let text = if text.trim().is_empty() {
+                                "（模型没有返回内容）".to_string()
+                            } else {
+                                text
+                            };
+                            self.record(Record::Assistant { text: text.clone() });
+                            self.record(update);
+                            Some(Entry::Assistant { text, pending: false })
+                        }
+                        Err(message) => {
+                            let kind = if stopped {
+                                NoticeKind::Stopped
+                            } else {
+                                NoticeKind::Error
+                            };
+                            self.record(Record::Notice {
+                                kind,
+                                text: message.clone(),
+                            });
+                            Some(if stopped {
                                 Entry::Notice(message)
                             } else {
                                 Entry::Error(message)
-                            }),
-                        };
-                        if let Some(replacement) = replacement {
-                            *self.entries.last_mut().expect("刚才看过有元素") = replacement;
+                            })
                         }
+                    };
+                    if let Some(replacement) = replacement {
+                        *self.entries.last_mut().expect("刚才看过有元素") = replacement;
                     }
                 }
             }
@@ -377,14 +497,16 @@ impl ChatPage {
         tools::abort_app_tool();
         self.entries.clear();
         self.history.clear();
+        // 上一段对话的文件就此收尾；下一句发出去时再开一个新的
+        self.session = None;
+        tools::set_session(None);
         self.busy = false;
         // 还在跑的那一轮之后发出的事件都作废
         self.turn += 1;
         self.clear_input = false;
         self.send_requested = false;
         // 上一段对话里的语音不再放
-        self.playing = None;
-        self.play_generation += 1;
+        self.player.stop();
         cx.notify();
     }
 
@@ -455,79 +577,14 @@ impl ChatPage {
 
     /// 点了播放 / 暂停：正在放的这条就停；否则停掉别的、放这条。
     fn toggle_audio(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
-        let mine = self
-            .playing
-            .as_ref()
-            .is_some_and(|playing| playing.entry == entry && playing.artifact == artifact);
-        if mine {
-            self.playing = None;
-            self.play_generation += 1;
-            cx.notify();
-            return;
-        }
         let Some(path) = self.artifact_path(entry, artifact) else {
             return;
         };
         let Some(Preview::Audio { pcm, .. }) = self.previews.get(&path) else {
             return;
         };
-        // 句柄一丢，原来那段就停了
-        self.playing = None;
-        self.play_generation += 1;
-        let generation = self.play_generation;
         let pcm = Arc::clone(pcm);
-        // 打开播放设备可能要等一下，放到后台去；句柄回来之前不显示成「播放中」
-        let task = cx.background_spawn(async move {
-            audio::play(&pcm, None::<Box<dyn FnOnce() + Send>>)
-        });
-        cx.spawn(async move |this, cx| {
-            let playback = match task.await {
-                Ok(playback) => playback,
-                Err(e) => {
-                    let _ = this.update(cx, |page, cx| page.toast(format!("无法播放：{e}"), cx));
-                    return;
-                }
-            };
-            // 等设备的时候用户可能停了、或者点了别的：这次启动作废（句柄一丢就停）
-            let started = this
-                .update(cx, |page, cx| {
-                    if page.play_generation != generation {
-                        return false;
-                    }
-                    page.playing = Some(Playing {
-                        entry,
-                        artifact,
-                        playback,
-                    });
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !started {
-                return;
-            }
-            loop {
-                Timer::after(PLAY_TICK).await;
-                let alive = this
-                    .update(cx, |page, cx| {
-                        let alive = page
-                            .playing
-                            .as_ref()
-                            .is_some_and(|playing| playing.playback.is_playing());
-                        // 放完了就把句柄收掉
-                        if !alive {
-                            page.playing = None;
-                        }
-                        cx.notify();
-                        alive
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.player.toggle((entry, artifact), pcm, cx);
     }
 
     /// 一句话的提醒用浮出的通知（几秒后自动消失）。
@@ -555,18 +612,15 @@ impl ChatPage {
                     Some(Preview::Audio { pcm, peaks }) => (Some(Arc::clone(peaks)), pcm.duration()),
                     _ => (None, artifact.seconds.unwrap_or(0.0)),
                 };
-                let mine = self
-                    .playing
-                    .as_ref()
-                    .filter(|playing| playing.entry == entry && playing.artifact == n);
+                let playing = self.player.playing(&(entry, n));
                 let toggle = Rc::new(cx.listener(move |this, _ev, _window, cx| this.toggle_audio(entry, n, cx)));
                 audio_card(
                     id,
                     &artifact.label,
                     seconds,
                     peaks,
-                    mine.is_some(),
-                    mine.map(|playing| playing.playback.position()).unwrap_or(0.0),
+                    playing.is_some(),
+                    playing.map(|playing| playing.position()).unwrap_or(0.0),
                     toggle,
                     open,
                     cx,
@@ -608,21 +662,6 @@ impl ChatPage {
         } else {
             self.config.model.clone()
         }
-    }
-
-    fn render_header_right(&self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("chat-new")
-                    .outline()
-                    .compact()
-                    .icon(IconName::Plus)
-                    .label("新对话")
-                    .disabled(self.entries.is_empty())
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.new_conversation(cx))),
-            )
-            .into_any_element()
     }
 
     fn render_setup_banner(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -853,6 +892,16 @@ impl ChatPage {
                     .w_full()
                     .gap_3()
                     .px_2()
+                    // 「新对话」放在输入框里这一行的最左边；还没有对话时点是灰的
+                    .child(
+                        Button::new("chat-new")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .label("新对话")
+                            .disabled(self.entries.is_empty())
+                            .on_click(cx.listener(|this, _ev, _w, cx| this.new_conversation(cx))),
+                    )
                     .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(
                         "Enter 发送 · Shift+Enter 换行",
                     ))
@@ -870,7 +919,235 @@ impl ChatPage {
 }
 
 fn config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(crate::settings::data_dir().join("agent_config.json")).and_then(|m| m.modified()).ok()
+    // 接口配置在设置文件里；主题、线程数这些改动也会动这个文件，多读一次配置不算什么
+    crate::settings::settings_mtime()
+}
+
+/// 把会话文件里的记录重放成消息列表：和对话进行时一条一条插进去的结果一样
+///（工具行插在「正在思考」那条前面，回答到了换掉它）。返回（条目，最后一轮是不是没有答完）。
+/// 文件已经不在的产出不带回来。
+fn replay(records: &[Record]) -> (Vec<Entry>, bool) {
+    let mut entries: Vec<Entry> = Vec::new();
+    // 有一轮开着：用户的话记下了，回答还没到。「正在思考」那条排在最后
+    let mut open = false;
+    for record in records {
+        match record {
+            Record::Meta { .. } | Record::History { .. } => {}
+            Record::User { text } => {
+                // 上一轮没答完（程序中途被关）就又来了一句：先把那一轮收掉
+                finish_turn(&mut entries, &mut open, Entry::Notice(UNFINISHED.to_string()));
+                entries.push(Entry::User(text.clone()));
+                entries.push(Entry::Assistant {
+                    text: String::new(),
+                    pending: true,
+                });
+                open = true;
+            }
+            Record::ToolCall { name, detail } => {
+                if !open {
+                    continue;
+                }
+                let at = entries.len() - 1;
+                entries.insert(
+                    at,
+                    Entry::Tool {
+                        name: name.clone(),
+                        detail: detail.clone(),
+                        state: ToolState::Running,
+                        artifacts: Vec::new(),
+                    },
+                );
+            }
+            Record::ToolResult { name, state, artifacts } => {
+                for entry in entries.iter_mut().rev() {
+                    if let Entry::Tool { name: n, state: current, artifacts: slot, .. } = entry {
+                        if n == name && *current == ToolState::Running {
+                            *current = ToolState::from(*state);
+                            *slot = artifacts
+                                .iter()
+                                .filter(|artifact| artifact.path.exists())
+                                .cloned()
+                                .collect();
+                            break;
+                        }
+                    }
+                }
+            }
+            Record::Assistant { text } => finish_turn(
+                &mut entries,
+                &mut open,
+                Entry::Assistant {
+                    text: text.clone(),
+                    pending: false,
+                },
+            ),
+            Record::Notice { kind, text } => finish_turn(
+                &mut entries,
+                &mut open,
+                match kind {
+                    NoticeKind::Stopped => Entry::Notice(text.clone()),
+                    NoticeKind::Error => Entry::Error(text.clone()),
+                },
+            ),
+        }
+    }
+    let unfinished = open;
+    if open {
+        finish_turn(&mut entries, &mut open, Entry::Notice(UNFINISHED.to_string()));
+    }
+    // 没等到结果的工具调用（程序中途被关）标成已停止
+    for entry in &mut entries {
+        if let Entry::Tool { state, .. } = entry {
+            if *state == ToolState::Running {
+                *state = ToolState::Stopped;
+            }
+        }
+    }
+    (entries, unfinished)
+}
+
+/// 一轮结束：开着的这一轮里「正在思考」的那条换成 `replacement`。
+fn finish_turn(entries: &mut [Entry], open: &mut bool, replacement: Entry) {
+    if *open {
+        if let Some(last) = entries.last_mut() {
+            *last = replacement;
+        }
+    }
+    *open = false;
+}
+
+#[cfg(test)]
+mod tests {
+    // 这个模块 glob 引入了 gpui_kit：测试模块只导入要用的，不能 `use super::*`（gpui 的 `test` 宏会盖掉 `#[test]`）
+    use super::{replay, Entry, ToolState, UNFINISHED};
+    use crate::session::{NoticeKind, Record, ToolEnd};
+    use agent::Artifact;
+    use std::path::PathBuf;
+
+    fn user(text: &str) -> Record {
+        Record::User { text: text.into() }
+    }
+
+    fn assistant(text: &str) -> Record {
+        Record::Assistant { text: text.into() }
+    }
+
+    fn tool(name: &str) -> Record {
+        Record::ToolCall {
+            name: name.into(),
+            detail: String::new(),
+        }
+    }
+
+    fn result(name: &str, state: ToolEnd, artifacts: Vec<Artifact>) -> Record {
+        Record::ToolResult {
+            name: name.into(),
+            state,
+            artifacts,
+        }
+    }
+
+    /// 答完的一轮：用户的话、工具行、回答各就各位；文件已经不在的产出不带回来
+    #[test]
+    fn replay_rebuilds_a_finished_conversation() {
+        let keep = std::env::temp_dir().join(format!("miaocr-replay-{}.png", std::process::id()));
+        std::fs::write(&keep, b"png").unwrap();
+        let gone = PathBuf::from("Z:/miaocr/不存在的产出.wav");
+        assert!(!gone.exists());
+        let records = vec![
+            Record::Meta {
+                version: 1,
+                id: "20261217-154102".into(),
+                created: String::new(),
+                model: "m".into(),
+            },
+            user("把「你好」读出来"),
+            tool("app_tts"),
+            result(
+                "app_tts",
+                ToolEnd::Done,
+                vec![
+                    Artifact {
+                        path: keep.clone(),
+                        ..Artifact::default()
+                    },
+                    Artifact {
+                        path: gone.clone(),
+                        ..Artifact::default()
+                    },
+                ],
+            ),
+            assistant("读好了。"),
+            Record::History {
+                messages: vec![],
+                full: false,
+            },
+            user("再来一次"),
+            Record::Notice {
+                kind: NoticeKind::Stopped,
+                text: "已停止".into(),
+            },
+        ];
+        let (entries, unfinished) = replay(&records);
+        assert!(!unfinished);
+        assert_eq!(entries.len(), 5);
+        assert!(matches!(&entries[0], Entry::User(text) if text == "把「你好」读出来"));
+        match &entries[1] {
+            Entry::Tool { name, state, artifacts, .. } => {
+                assert_eq!(name, "app_tts");
+                assert_eq!(*state, ToolState::Done);
+                assert_eq!(artifacts.len(), 1, "文件不在的那个不带回来");
+                assert_eq!(artifacts[0].path, keep);
+            }
+            other => panic!("第二项应该是工具行：{other:?}"),
+        }
+        assert!(matches!(&entries[2], Entry::Assistant { text, pending: false } if text == "读好了。"));
+        assert!(matches!(&entries[3], Entry::User(text) if text == "再来一次"));
+        assert!(matches!(&entries[4], Entry::Notice(text) if text == "已停止"));
+        let _ = std::fs::remove_file(&keep);
+    }
+
+    /// 程序在回答之前被关：没等到结果的工具标成已停止，最后补一句说明
+    #[test]
+    fn replay_closes_a_turn_cut_off_by_a_shutdown() {
+        let records = vec![
+            user("第一问"),
+            tool("screenshot"),
+            tool("ocr_read"),
+            result("ocr_read", ToolEnd::Done, vec![]),
+        ];
+        let (entries, unfinished) = replay(&records);
+        assert!(unfinished);
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(&entries[1], Entry::Tool { state: ToolState::Stopped, .. }), "截图没有等到结果");
+        assert!(matches!(&entries[2], Entry::Tool { state: ToolState::Done, .. }), "结果配到同名的那一条上");
+        assert!(matches!(&entries[3], Entry::Notice(text) if text == UNFINISHED));
+    }
+
+    /// 被关之后又接着聊过：前面那一轮收掉，后面的照常
+    #[test]
+    fn replay_handles_a_turn_followed_by_later_ones() {
+        let records = vec![
+            user("第一问"),
+            tool("app_tts"),
+            user("第二问"),
+            assistant("第二答"),
+            user("第三问"),
+            Record::Notice {
+                kind: NoticeKind::Error,
+                text: "接口返回 401".into(),
+            },
+        ];
+        let (entries, unfinished) = replay(&records);
+        assert!(!unfinished);
+        assert_eq!(entries.len(), 7);
+        assert!(matches!(&entries[1], Entry::Tool { state: ToolState::Stopped, .. }));
+        assert!(matches!(&entries[2], Entry::Notice(text) if text == UNFINISHED));
+        assert!(matches!(&entries[3], Entry::User(text) if text == "第二问"));
+        assert!(matches!(&entries[4], Entry::Assistant { text, pending: false } if text == "第二答"));
+        assert!(matches!(&entries[5], Entry::User(text) if text == "第三问"));
+        assert!(matches!(&entries[6], Entry::Error(text) if text == "接口返回 401"));
+    }
 }
 
 /// 工具行上显示的名字：应用工具显示应用的中文名（「语音合成」），基础工具也换成中文；
@@ -913,14 +1190,16 @@ impl Render for ChatPage {
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
 
-        // 页面顶上不放标题和说明，只留右侧的几个操作
-        let toolbar = h_flex()
-            .w_full()
-            .justify_end()
-            .child(self.render_header_right(cx));
         let theme = cx.theme().clone();
 
-        let mut list = v_flex().w_full().max_w(px(LIST_WIDTH)).mx_auto().gap_3().py_2();
+        // 页面顶上不放标题、说明和按钮：这一页只有对话和输入框
+        let mut list = v_flex()
+            .w_full()
+            .max_w(px(LIST_WIDTH))
+            .mx_auto()
+            .gap_3()
+            .pt_4()
+            .pb_3();
         if self.entries.is_empty() {
             list = list.child(self.render_empty(cx));
         } else {
@@ -953,7 +1232,6 @@ impl Render for ChatPage {
                 },
             ))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| this.drop_files(paths, cx)))
-            .child(div().flex_none().px_5().pt_3().pb_1().child(toolbar))
             .child(self.render_scroller(list))
             .child(div().flex_none().px_5().pb_5().child(composer))
     }

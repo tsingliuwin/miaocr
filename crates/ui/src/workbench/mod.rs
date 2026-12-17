@@ -20,7 +20,8 @@ mod media;
 
 pub(crate) use audio::{
     engine_banner, format_duration, labeled_row, level_meter, packs_banner, select_control,
-    status_chips, track_file_drops, waveform, FileDrop, ParamPick,
+    status_chips, track_file_drops, waveform, AudioHost, AudioPlayer, WAVE_BUCKETS, FileDrop,
+    ParamPick,
 };
 pub(crate) use media::{audio_card, file_card, image_card};
 
@@ -167,13 +168,9 @@ fn adjust_threads(settings: &Entity<AppSettings>, delta: i32, cx: &mut App) {
 }
 
 /// 弹出「另存为」并把文本写进去。返回接收器，调用方一般不用管结果。
-pub(crate) fn save_text(
-    settings: &Entity<AppSettings>,
-    text: String,
-    suggested_name: &str,
-    cx: &mut App,
-) {
-    let dir: PathBuf = settings.read(cx).output_dir();
+/// 对话框从今天的产出目录（`~/.miaocr/output/<日期>`）开始。
+pub(crate) fn save_text(text: String, suggested_name: &str, cx: &mut App) {
+    let dir: PathBuf = crate::settings::output_dir_today();
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested_name));
     cx.spawn(async move |_cx: &mut AsyncApp| {
         if let Ok(Ok(Some(path))) = receiver.await {

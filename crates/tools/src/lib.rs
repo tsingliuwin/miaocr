@@ -12,7 +12,7 @@ use vision::BackendType;
 mod app_tools;
 
 pub use app_tools::{
-    abort_app_tool, is_tool_app, register_app_tools, set_output_dir, tool_name, was_cancelled,
+    abort_app_tool, is_tool_app, register_app_tools, set_session, tool_name, was_cancelled,
 };
 pub use app_tools::AppToolAdapter;
 
@@ -168,7 +168,8 @@ impl Tool for ScreenshotTool {
                 image::ImageFormat::Png,
             )
             .map_err(|e| e.to_string())?;
-        let path = std::env::temp_dir().join(format!("miaocr_shot_{}.png", std::process::id()));
+        // 整屏图放在数据目录的 tmp 下（界面启动时清空）：它是给模型看的草稿，不算产出
+        let path = miaocr_cli::paths::tmp_dir().join(format!("miaocr_shot_{}.png", std::process::id()));
         std::fs::write(&path, png).map_err(|e| e.to_string())?;
         Ok(ToolOutput {
             text: format!("已截图保存: {} ({}x{})", path.display(), w, h),

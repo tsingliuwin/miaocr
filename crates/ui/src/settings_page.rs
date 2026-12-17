@@ -1,7 +1,9 @@
 //! 设置：标题栏的设置图标打开的圆角弹窗。弹窗用 gpui-component 的 `Dialog`，里面是组件自带的
 //! `Settings`：左侧是可以搜索的导航（只有页面，不折叠出分组的子项），右侧是分组后的设置项。改动即时保存到 `~/.miaocr/settings.json`
-//!（模型接口存在 `agent_config.json`）。页面是 通用 / 模型 / 关于（快捷键在「通用」里）；项目主打本地模型，
+//!（「问 AI」的大模型接口也在这个文件里，见 `settings.rs`）。页面是 通用 / 模型 / 关于（快捷键在「通用」里）；项目主打本地模型，
 //! 百度 AI Studio 那套云端 OCR 配置不在设置里（字段还留在 `settings.json` 里，供那个引擎继续用）。
+
+use std::path::Path;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup};
@@ -31,7 +33,6 @@ const NAV_WIDTH: Pixels = px(180.);
 
 pub struct SettingsPage {
     settings: Entity<AppSettings>,
-    agent: AgentConfig,
     /// 左侧导航选中的页面和搜索词。
     state: Entity<SettingsState>,
     shell: Option<WeakEntity<AppShell>>,
@@ -40,7 +41,6 @@ pub struct SettingsPage {
     input_api_key: Entity<InputState>,
     input_agent_model: Entity<InputState>,
     input_base_url: Entity<InputState>,
-    input_output_dir: Entity<InputState>,
 }
 
 impl SettingsPage {
@@ -49,8 +49,8 @@ impl SettingsPage {
         settings: Entity<AppSettings>,
         cx: &mut Context<Self>,
     ) -> Self {
+        // 接口配置多数时候就是设置里的 `agent`；旧版本单独放的 `agent_config.json` 还没并进来时先读它
         let agent = AgentConfig::load();
-        let s = settings.read(cx).clone();
         let input_api_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -67,13 +67,6 @@ impl SettingsPage {
                 .placeholder("https://api.deepseek.com")
                 .default_value(agent.base_url.clone())
         });
-        let input_output_dir = cx.new(|cx| {
-            let shown = s
-                .output_dir
-                .clone()
-                .unwrap_or_else(|| s.output_dir().display().to_string());
-            InputState::new(window, cx).default_value(shown)
-        });
         // 输入框一改就保存，设置里不用再放「保存」按钮
         for input in [&input_api_key, &input_agent_model, &input_base_url] {
             cx.subscribe(input, |this, _state, event: &InputEvent, cx| {
@@ -85,14 +78,12 @@ impl SettingsPage {
         }
         Self {
             settings,
-            agent,
             state: cx.new(|cx| SettingsState::new(window, cx)),
             shell: None,
             topmost: false,
             input_api_key,
             input_agent_model,
             input_base_url,
-            input_output_dir,
         }
     }
 
@@ -188,7 +179,6 @@ impl SettingsPage {
     // ── 各个页面 ────────────────────────────────────────────────────────────
 
     fn general_page(&self, cx: &mut Context<Self>) -> SettingPage {
-        let entity = cx.entity();
         let settings = self.settings.clone();
 
         // 外观用分段按钮选：跟随系统 / 浅色 / 深色。换主题要带着窗口刷新，所以自己接点击
@@ -289,31 +279,6 @@ impl SettingsPage {
         })
         .id("settings-threads-item");
 
-        let output_dir_item = SettingItem::render({
-            let input = self.input_output_dir.clone();
-            let entity = entity.clone();
-            move |_options, _window, _cx| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&input).disabled(true)))
-                    .child(
-                        Button::new("settings-pick-dir")
-                            .outline()
-                            .compact()
-                            .icon(IconName::FolderOpen)
-                            .label("更改")
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_ev, window, cx| {
-                                    entity.update(cx, |this, cx| this.pick_output_dir(window, cx))
-                                }
-                            }),
-                    )
-            }
-        })
-        .id("settings-output-dir-item");
-
         SettingPage::new("通用")
             .icon(Icon::new(IconName::Settings))
             .group(SettingGroup::new().item(Self::heading("外观")).item(theme_item))
@@ -330,9 +295,8 @@ impl SettingsPage {
             )
             .group(
                 SettingGroup::new()
-                    .item(Self::heading("推理与输出"))
-                    .item(threads_item)
-                    .item(output_dir_item),
+                    .item(Self::heading("推理"))
+                    .item(threads_item),
             )
     }
 
@@ -393,7 +357,7 @@ impl SettingsPage {
         let log_path = if crate::logging::enabled() {
             crate::logging::log_file_path()
         } else {
-            data_dir.join("run.log")
+            crate::logging::log_file_target()
         };
 
         let version_item = SettingItem::render(move |_options, _window, _cx| {
@@ -404,33 +368,15 @@ impl SettingsPage {
         .id("settings-version-item");
         let data_dir_item = SettingItem::render({
             let data_dir = data_dir.clone();
-            move |_options, _window, cx| {
-                let theme = cx.theme().clone();
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(data_dir.display().to_string()),
-                    )
-                    .child(
-                        Button::new("settings-open-data-dir")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::FolderOpen)
-                            .on_click({
-                                let data_dir = data_dir.clone();
-                                move |_ev, _w, cx| crate::images::reveal_path(&data_dir, cx)
-                            }),
-                    )
-            }
+            move |_options, _window, cx| Self::path_row("settings-open-data-dir", &data_dir, cx)
         })
         .id("settings-data-dir-item");
+        // 产出固定放在数据目录的 output 下（按日期分）：去掉「结果保存目录」设置之后，在这里告诉用户东西放在哪
+        let output_item = SettingItem::render({
+            let output = data_dir.join("output");
+            move |_options, _window, cx| Self::path_row("settings-open-output", &output, cx)
+        })
+        .id("settings-output-item");
 
         let log_item = SettingItem::render({
             let entity = entity.clone();
@@ -481,7 +427,8 @@ impl SettingsPage {
                 SettingGroup::new()
                     .item(Self::heading("喵Agent"))
                     .item(version_item)
-                    .item(data_dir_item),
+                    .item(data_dir_item)
+                    .item(output_item),
             )
             .group(
                 SettingGroup::new()
@@ -503,6 +450,34 @@ impl SettingsPage {
                         }
                     }),
             )
+    }
+
+    /// 一个目录的路径加「在文件管理器里打开」的按钮。
+    fn path_row(id: &'static str, dir: &Path, cx: &mut App) -> AnyElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(dir.display().to_string()),
+            )
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .compact()
+                    .icon(IconName::FolderOpen)
+                    .on_click({
+                        let dir = dir.to_path_buf();
+                        move |_ev, _w, cx| crate::images::reveal_path(&dir, cx)
+                    }),
+            )
+            .into_any_element()
     }
 
     /// 分组标题。组件的分组一旦设了 `title`，左侧导航里这一页就会变成能折叠的子菜单，
@@ -540,10 +515,11 @@ impl SettingsPage {
 
     // ── 保存 ────────────────────────────────────────────────────────────────
 
+    /// 接口的三个输入框写进设置里的 `agent`。空着的模型和地址换成默认值。
     fn save_agent(&mut self, cx: &mut Context<Self>) {
         let model = self.input_agent_model.read(cx).value().trim().to_string();
         let base_url = self.input_base_url.read(cx).value().trim().to_string();
-        self.agent = AgentConfig {
+        let agent = AgentConfig {
             api_key: self.input_api_key.read(cx).value().trim().to_string(),
             model: if model.is_empty() {
                 "deepseek-chat".to_string()
@@ -556,7 +532,10 @@ impl SettingsPage {
                 base_url
             },
         };
-        self.agent.save();
+        self.settings.update(cx, |s, _| {
+            s.agent = Some(agent);
+            s.save();
+        });
     }
 
     /// 从磁盘重读设置，并同步回各个输入框。
@@ -566,19 +545,13 @@ impl SettingsPage {
             *current = s.clone();
             cx.notify();
         });
-        self.agent = AgentConfig::load();
-        let shown_dir = s
-            .output_dir
-            .clone()
-            .unwrap_or_else(|| s.output_dir().display().to_string());
+        let agent = AgentConfig::load();
         self.input_api_key
-            .update(cx, |st, cx| st.set_value(self.agent.api_key.clone(), window, cx));
+            .update(cx, |st, cx| st.set_value(agent.api_key.clone(), window, cx));
         self.input_agent_model
-            .update(cx, |st, cx| st.set_value(self.agent.model.clone(), window, cx));
+            .update(cx, |st, cx| st.set_value(agent.model.clone(), window, cx));
         self.input_base_url
-            .update(cx, |st, cx| st.set_value(self.agent.base_url.clone(), window, cx));
-        self.input_output_dir
-            .update(cx, |st, cx| st.set_value(shown_dir, window, cx));
+            .update(cx, |st, cx| st.set_value(agent.base_url.clone(), window, cx));
         tlog("settings: 已从磁盘重载");
         cx.refresh_windows();
     }
@@ -604,33 +577,5 @@ impl SettingsPage {
         crate::logging::tlog(if value { "调试日志已打开" } else { "调试日志已关闭" });
         crate::logging::set_enabled(value);
         cx.refresh_windows();
-    }
-
-    /// 选一个新的结果保存目录。
-    fn pick_output_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择结果保存目录".into()),
-        });
-        let dir_input = self.input_output_dir.clone();
-        let settings = self.settings.clone();
-        window
-            .spawn(cx, async move |cx: &mut AsyncWindowContext| {
-                let picked = receiver.await;
-                let Some(dir) = picked.ok().and_then(Result::ok).flatten().and_then(|mut d| d.pop()) else {
-                    return;
-                };
-                let shown = dir.display().to_string();
-                let _ = cx.update(|window, cx| {
-                    settings.update(cx, |s, _| {
-                        s.output_dir = Some(shown.clone());
-                        s.save();
-                    });
-                    dir_input.update(cx, |st, cx| st.set_value(shown, window, cx));
-                });
-            })
-            .detach();
     }
 }

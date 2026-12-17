@@ -15,20 +15,20 @@ use miaocr_cli::client;
 use miaocr_cli::protocol::{CommandResult, ErrorCode, FileKind};
 use serde_json::{json, Value};
 
-/// 产出的保存目录，交给命令行程序的 `--out-dir`。界面在启动和改设置之后调用 [`set_output_dir`]。
-static OUTPUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// 当前会话的 id，交给命令行程序的 `--session`：这一轮对话里工具产出的文件名以它开头。
+/// 界面在开始一个会话、新开对话时调用 [`set_session`]。
+static SESSION: Mutex<Option<String>> = Mutex::new(None);
 
-/// 设置产出的保存目录。
-pub fn set_output_dir(dir: PathBuf) {
-    *OUTPUT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+/// 设置当前会话的 id；`None` 表示不在会话里（新开对话还没发第一句）。
+pub fn set_session(id: Option<String>) {
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
 
-fn output_dir() -> PathBuf {
-    OUTPUT_DIR
+fn session() -> Option<String> {
+    SESSION
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("miaocr-outputs"))
 }
 
 /// 文字结果最多回给模型这么多字，免得一次识别把上下文撑爆。
@@ -324,9 +324,10 @@ impl Tool for AppToolAdapter {
                 missing.join("、")
             ));
         }
+        // 产出由命令行程序放进数据目录下当天的 output 子目录，文件名以会话 id 开头
         let global = Global {
             json: true,
-            out_dir: Some(output_dir()),
+            session: session(),
             ..Global::default()
         };
         let result = client::run(&invocation, &global)?;

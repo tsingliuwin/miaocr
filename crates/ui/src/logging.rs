@@ -1,11 +1,11 @@
 //! 日志与 panic 钩子。
 //!
 //! 程序是无终端的 GUI 子系统（debug 构建也是）。**默认不记日志**：每条日志都是一次写文件，
-//! 平时用不着，还会把 `~/.miaocr/run.log` 越撑越大。要排查问题时再打开，三种方式任选：
+//! 平时用不着，还会把日志越撑越大。要排查问题时再打开，三种方式任选：
 //! 启动参数 `--log`、环境变量 `MIAOCR_LOG=1`，或者设置页「关于」里的「记录调试日志」。
-//! 打开后日志同时写 stderr 和 `~/.miaocr/run.log`，`tail -f ~/.miaocr/run.log` 即可看实时输出；
+//! 打开后日志同时写 stderr 和 `~/.miaocr/logs/run.log`，`tail -f` 即可看实时输出；
 //! gpui 等依赖经 `log` 门面打的 Info 及以上日志也会一起记进来。
-//! panic 不受开关影响：崩溃信息始终追加到 `~/.miaocr/panic.log`。
+//! panic 不受开关影响：崩溃信息始终追加到 `~/.miaocr/logs/panic.log`。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,13 +49,13 @@ pub fn requested(args: &[String]) -> bool {
     crate::settings::AppSettings::load().debug_log
 }
 
-/// 安装 panic 钩子：panic 信息追加写进 `~/.miaocr/panic.log`。
+/// 安装 panic 钩子：panic 信息追加写进 `~/.miaocr/logs/panic.log`。
 ///
 /// 不看调试日志的开关：平时不记日志，出了崩溃至少得留下一条线索。
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}");
-        let path = data_dir().join("panic.log");
+        let path = miaocr_cli::paths::log_file_in(&data_dir(), "panic.log");
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -67,13 +67,18 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// 日志落盘路径：优先 `~/.miaocr/run.log`；不可写时回退到系统临时目录并告警一次。
+/// 调试日志应该写到的地方：`~/.miaocr/logs/run.log`。不碰磁盘，给设置页显示路径用。
+pub fn log_file_target() -> PathBuf {
+    miaocr_cli::paths::logs_dir_in(&data_dir()).join("run.log")
+}
+
+/// 日志落盘路径：优先 `~/.miaocr/logs/run.log`；不可写时回退到系统临时目录并告警一次。
 ///
-/// 会顺手把日志文件建出来（试一下能不能写），所以只在调试日志打开时才调。
+/// 会顺手把日志目录和文件建出来（试一下能不能写），所以只在调试日志打开时才调。
 pub fn log_file_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let primary = data_dir().join("run.log");
+        let primary = miaocr_cli::paths::log_file_in(&data_dir(), "run.log");
         if std::fs::OpenOptions::new()
             .create(true)
             .append(true)

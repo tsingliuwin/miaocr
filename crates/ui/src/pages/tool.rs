@@ -29,7 +29,6 @@ use crate::app::{h_flex, v_flex};
 use crate::images::{self, PREVIEW_EDGE};
 use crate::logging::tlog;
 use crate::ocr_worker::OcrJob;
-use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, drop_placeholder, input_actions, pack_tag, page_header, save_text, state_tag,
     thumb, track_drops, ImageInput, ItemProgress, LoadedImage, HINT_WINDOW,
@@ -63,7 +62,6 @@ struct ActiveJob {
 pub struct ToolPage {
     app: &'static dyn App,
     jobs: Sender<OcrJob>,
-    settings: Entity<AppSettings>,
     params: Params,
     items: Vec<ToolItem>,
     active: Option<ActiveJob>,
@@ -86,7 +84,6 @@ impl ToolPage {
     pub fn new(
         app: &'static dyn App,
         jobs: Sender<OcrJob>,
-        settings: Entity<AppSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -132,7 +129,6 @@ impl ToolPage {
         let page = Self {
             app,
             jobs,
-            settings,
             params: meta.params.defaults(),
             items: Vec::new(),
             active: None,
@@ -379,7 +375,7 @@ impl ToolPage {
             return;
         };
         let image = payload.image.clone();
-        let dir = self.settings.read(cx).output_dir();
+        let dir = crate::settings::output_dir_today();
         let receiver = cx.prompt_for_new_path(&dir, Some("result.png"));
         cx.spawn(async move |_this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let Ok(Ok(Some(path))) = receiver.await else {
@@ -1200,7 +1196,7 @@ impl ToolPage {
         } else {
             format!("{stem} · {}.txt", self.app.meta().name)
         };
-        save_text(&self.settings, text.clone(), &name, cx);
+        save_text(text.clone(), &name, cx);
     }
 }
 

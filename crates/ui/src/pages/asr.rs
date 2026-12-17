@@ -26,7 +26,6 @@ use smol::Timer;
 
 use crate::app::{h_flex, v_flex};
 use crate::logging::tlog;
-use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, drop_placeholder, engine_banner, format_duration, level_meter, packs_banner,
     page_header, save_text, segmented, select_control, state_tag, status_chips, track_file_drops,
@@ -87,7 +86,6 @@ enum TextView {
 }
 
 pub struct AsrPage {
-    settings: Entity<AppSettings>,
     params: Params,
     items: Vec<AsrItem>,
     selected: Option<u64>,
@@ -217,9 +215,8 @@ fn spawn_job(
 }
 
 impl AsrPage {
-    pub fn new(settings: Entity<AppSettings>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let page = Self {
-            settings,
             params: app_meta()
                 .map(|meta| meta.params.defaults())
                 .unwrap_or_default(),
@@ -695,7 +692,7 @@ impl AsrPage {
             transcript.timestamped_text()
         };
         let name = format!("{} · 语音识别.{ext}", file_stem(&item.label));
-        save_text(&self.settings, text, &name, cx);
+        save_text(text, &name, cx);
     }
 
     // ── 渲染 ────────────────────────────────────────────────────────────────

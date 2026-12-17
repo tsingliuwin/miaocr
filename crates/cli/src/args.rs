@@ -52,8 +52,10 @@ pub struct Global {
     pub verbose: bool,
     /// 数据目录（默认 `~/.miaocr`）。
     pub data_dir: Option<PathBuf>,
-    /// 产出文件的保存目录（默认是数据目录下的 `output`）。
+    /// 产出文件的保存目录（默认是数据目录下的 `output/<日期>`）。
     pub out_dir: Option<PathBuf>,
+    /// 会话 id：有它时产出的文件名以它开头（`<会话id>-<模块>-<时分秒>`），顺着文件名能找回是哪个会话生成的。
+    pub session: Option<String>,
     pub threads: Option<usize>,
     pub device: Option<Device>,
 }
@@ -128,7 +130,13 @@ pub fn build_command(version: &str) -> Command {
                 .long("out-dir")
                 .value_name("目录")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("产出文件的保存目录，默认是数据目录下的 output"),
+                .help("产出文件的保存目录，默认是数据目录下 output 里按日期分的子目录"),
+        ))
+        .arg(global(
+            Arg::new("session")
+                .long("session")
+                .value_name("ID")
+                .help("会话 id：产出的文件名以它开头（<会话id>-<模块>-<时分秒>）"),
         ))
         .arg(global(
             Arg::new("threads")
@@ -418,6 +426,12 @@ fn global_from(matches: &ArgMatches) -> Global {
         verbose: matches.get_flag("verbose"),
         data_dir: path("data-dir"),
         out_dir: path("out-dir"),
+        session: matches
+            .try_get_one::<String>("session")
+            .ok()
+            .flatten()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
         threads: matches.try_get_one::<usize>("threads").ok().flatten().copied(),
         device: matches
             .try_get_one::<String>("device")
@@ -580,6 +594,9 @@ pub fn argv_of(invocation: &Invocation, global: &Global) -> (Vec<OsString>, Stdi
     }
     if let Some(dir) = &global.out_dir {
         push(&mut out, "--out-dir", Some(dir.as_os_str()));
+    }
+    if let Some(id) = &global.session {
+        push(&mut out, "--session", Some(OsStr::new(id)));
     }
     if let Some(threads) = global.threads {
         push(&mut out, "--threads", Some(OsStr::new(&threads.to_string())));
@@ -826,7 +843,7 @@ mod tests {
             .collect();
         assert_eq!(
             globals,
-            ["json", "quiet", "verbose", "data-dir", "out-dir", "threads", "device"]
+            ["json", "quiet", "verbose", "data-dir", "out-dir", "session", "threads", "device"]
         );
         for name in ["tts", "ocr", "asr", "matting", "list"] {
             let cmd = root
@@ -840,7 +857,7 @@ mod tests {
             });
             assert_eq!(positionals, usize::from(takes_file), "{name} 的位置参数个数不对");
         }
-        // 七个公共项一起给、跟在子命令后面也认：命令行工具拼出来的参数就是这个顺序
+        // 八个公共项一起给、跟在子命令后面也认：命令行工具拼出来的参数就是这个顺序
         let call = invocation("tts", InputArg::Text("你好".into()), serde_json::json!({}));
         let global = Global {
             json: true,
@@ -848,10 +865,23 @@ mod tests {
             verbose: true,
             data_dir: Some("data".into()),
             out_dir: Some("out dir".into()),
+            session: Some("20261217-154102".into()),
             threads: Some(3),
             device: Some(Device::Gpu),
         };
         assert_eq!(round_trip(&call, &global), (call, global));
+    }
+
+    /// `--session` 给了空白等于没给。
+    #[test]
+    fn blank_session_means_none() {
+        let root = build_command("test");
+        let parsed = parse(
+            &root,
+            vec!["miaocr-cli".into(), "tts".into(), "--text".into(), "你好".into(), "--session".into(), "  ".into()],
+        )
+        .expect("应能解析");
+        assert!(matches!(parsed, Parsed::App(_, Global { session: None, .. })));
     }
 
     /// 问 AI 的工具拼出来的命令行，命令行程序解析回去是同一次调用。

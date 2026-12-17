@@ -32,13 +32,14 @@ Cargo **虚拟 workspace**（无根包），成员：`crates/{vision, ui, agent,
 - `crates/tools` — Agent 工具箱（vision 能力包装 + `app_<id>` 应用工具）。应用工具不在进程内跑模型：
   每个都是 `miaocr-cli` 的客户端（拼参数、起子进程、读 JSON），和别的 agent 走同一条路径
 - `crates/llm` — LLM 客户端接缝（OpenAI 兼容 + Mock）
-- `crates/cli` — **命令行 `miaocr-cli`**：库（`protocol` JSON 结构、`args` 参数 ↔ 调用、`client` 起子进程、`runner` 执行）
-  + 可执行程序（薄薄的 `main`）。所有 agent（包括问 AI 自己）调用本地能力都走它；用法见 `docs/cli.md`
+- `crates/cli` — **命令行 `miaocr-cli`**：库（`protocol` JSON 结构、`args` 参数 ↔ 调用、`client` 起子进程、`runner` 执行、
+  `paths` 数据目录的布局和产出文件的起名）+ 可执行程序（薄薄的 `main`）。所有 agent（包括问 AI 自己）调用本地能力都走它；
+  用法见 `docs/cli.md`
 - `crates/ui` — 图形程序，crate 名 `miaocr-ui`，产物 `miaocr.exe` / `miaocr`（命令行是另一个可执行程序 `miaocr-cli`）
 
 依赖方向（无环）：`ui → apps → {vision, audio, modelhub, llm}`；`ui → infer / modelhub / vision / audio`；
 `vision → {modelhub, infer}`；`audio → modelhub`；`ui → tools → agent → llm`，`tools → {vision, apps, miaocr-cli}`，
-`miaocr-cli → {apps, vision, audio, modelhub, infer}`
+`miaocr-cli → {apps, vision, audio, modelhub, infer}`，`ui → miaocr-cli`（只用库：`paths`，界面和命令行写出来的东西才在同一个地方）
 （`tools/src/app_tools.rs` 把注册表里每个应用包装成 `app_<id>` 工具，执行时调 `miaocr_cli::client::run`）。
 workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*` 调用 ONNX Runtime。
 `infer::SessionCache` 整体加锁，**同一线程一次只能持有一个模型句柄**，要用下一个模型先放下上一个。
@@ -48,10 +49,31 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 各工具页仍然在进程内直接调 `App::run`（要进度、能取消、结果直接拿在手里）。`miaocr-cli.exe` 必须和 `miaocr.exe` 放在同一个目录
 （问 AI 的工具按同目录找它；环境变量 `MIAOCR_CLI` 可以指到别处，留给测试）。
 
+**数据目录**（`~/.miaocr`，布局定义在 `miaocr_cli::paths`，界面和命令行共用；2026-12-17 用户定的）：
+
+```text
+~/.miaocr/
+├── settings.json   设置，含「问 AI」的大模型接口（agent 一项）
+├── logs/           run.log、panic.log
+├── sessions/       <会话id>.jsonl，一次对话一个文件
+├── output/         产出，按日期分目录：<日期>/<会话id->模块-时分秒[-序号].<扩展名>
+├── tmp/            临时文件（问 AI 截的整屏图、命令行从 stdin 读进来的输入）；界面启动时清掉放了 10 分钟以上的
+└── models/         模型包
+```
+
+- 配置只有 `settings.json` 一份：大模型接口在 `agent` 里（原来单独放的 `agent_config.json` 由启动时的 `AppSettings::migrate()` 并进来，
+  写成功后删掉旧文件）。读取规则是「设置里有 `agent` 就用它，没有就回落到旧的 `agent_config.json`」，界面和命令行一致。
+  没有「结果保存目录」这个设置了：产出固定在 `output/` 下，各页「另存为」的对话框从当天的日期目录开始（文件名仍按内容起）
+- 自动产出的文件名是 `会话id-模块-唯一串`：会话 id 是会话开始的时刻（`20261217-154102`），「问 AI」调工具时用 `--session` 带上，
+  不在对话里产生的没有这一段；模块是能力的 id；唯一串是产出时刻的时分秒，同一秒里同一个能力再产出一个就加 `-2`、`-3`。
+  时间都按本地时间算，不在会话里的产出直接是 `tts-160233.wav`
+- 截图这类中间文件放 `tmp/`，不算产出、不进资产库
+
 ### `crates/ui/src` 模块
 
-- `main.rs` — 入口，只做启动：日志钩子、运行时初始化、开主窗口、解析启动参数
-- `app.rs` — 根视图 `AppShell`：标题栏 + 侧栏导航 + 路由；`Route { Home, Tool(id), Models }`（设置是弹窗，不占路由）。
+- `main.rs` — 入口，只做启动：日志钩子、把旧的大模型接口配置并进 `settings.json`（`AppSettings::migrate`）、清 `tmp/`、
+  运行时初始化、开主窗口、解析启动参数
+- `app.rs` — 根视图 `AppShell`：标题栏 + 侧栏导航 + 路由；`Route { Home, Tool(id), Models, Assets }`（设置是弹窗，不占路由）。
   侧栏从标题栏下面一直通到窗口底，底部是品牌区（`Sidebar::footer`，现在只放版本号；折叠时太窄，不显示）；没有状态条。
   标题栏左边只有折叠按钮和产品名，不再跟页面名（侧栏的高亮和各页自己的页头已经说明了）。
   **不要往标题栏、侧栏的品牌区里加汇总信息**（用户 2026-12-17 逐项定下来的）：逐个列能力的就绪状态、下载进度、设备和线程数
@@ -68,20 +90,31 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   `pages/asr.rs` — 语音识别（文件 / 录音 → 带时间戳的文字，TXT / SRT 导出）；`pages/tts.rs` — 语音合成（文字 → 语音）
 - `pages/chat.rs` — 首页：「问 AI」对话页（启动就停在这一页，侧栏第一项；把文件拖进来会转交给对应的工具页；
   空状态是猫头 logo +「你好，我是喵Agent」+ 两行说明 + 三个点一下就能发的例子；
-  底部输入框是白底圆角细边框，不套灰色卡片；右上角只有「新对话」，模型名是输入框里的纯文字）。
+  底部输入框是白底圆角细边框，不套灰色卡片；「新对话」是输入框下面那一行最左边的按钮（`+ 新对话`，没有对话时是灰的），
+  页面顶部不再有工具栏，模型名是输入框里的纯文字）。
   工具产出的语音、图片直接摆在对话里：工具行下面是卡片（音频能放、图片能点开看，`workbench/media.rs`），
   缩略图和波形在后台解码、按文件路径缓存在页面上；同一时间只放一段音频，新开对话时停掉。
   助手回复用组件的 `TextView::markdown` 排版（每条带唯一 id，元素 id 重复 debug 构建会 panic）；工具行显示应用的中文名。
   消息列表的滚动区域是自己搭的（`render_scroller`，原因见下面 gpui 一节里 `overflow_y_scrollbar()` 那条）：
   新消息到了滚到底，卡片解码完把内容顶高时、用户还停在底部就再跟一次；往上翻了就不打扰。
   点「停止」会结束正在跑的命令行子进程（`tools::abort_app_tool`），被打断的工具行标成灰色的「已停止」；
+  每一轮都记进会话文件（见下面 `session.rs`），启动时恢复上一次的对话；
   `pages/compose/translate.rs` — 截图翻译朗读（流水线）；
   `pages/compose/live.rs` — 实时字幕（自己的线程管录音、重采样、流式识别）
+- `session.rs` — 会话记录：一个会话一个 JSONL（`sessions/<会话id>.jsonl`，一行一条：meta / user / tool_call / tool_result /
+  assistant / notice / history），只管读写、不认识界面。发第一句话时才建文件（空对话不落盘），「新对话」收掉当前文件。
+  启动时 `ChatPage::restore` 读最新的一份（按修改时间）重放成消息列表、把交给模型的历史接上，再接着写进同一个文件；
+  文件已经不在的产出不带回来，没答完的那一轮补一句说明、没等到结果的工具标成「已停止」。
+  `history` 记录只记这一轮新加进模型历史的消息（对话太长、最早几轮被丢掉时整份记，`full: true`）。会话文件不清理、没有列表界面
 - `agent_bridge.rs` — 问 AI 的界面桥：系统提示词快照、`chat_turn`（后台线程跑一轮对话，工具调用经 `TurnObserver` 发事件）
 - `tray.rs` — 托盘图标 + 全局快捷键（独立线程，动作写进全局队列由 `AppShell::tick` 轮询）；`popup.rs` — 截图识别结果浮窗
   （独立窗口，贴着选区放）；`platform.rs` — 磁盘剩余空间、显示器缩放（`monitor_of`）
   托盘和「缩到托盘」是自研的过渡实现，以后要换成组件，见下面「gpui 在 Windows 上没有隐藏窗口的接口」一条
 - `models_page.rs` — 模型管理（没有单独的首页文件：首页就是 `pages/chat.rs`）
+- `assets_page.rs` — 资产库（侧栏「管理」组里「模型管理」下面；`--page assets`）：递归扫描 `output/`，左边列表
+  （图标、文件名、类型 · 大小 · 时间，新的在前；右上按 全部 / 音频 / 图片 / 文档 筛选），右边是选中那一项的预览：
+  音频是带波形的播放卡、图片是缩略图、文本文档显示开头 500 行、其它是文件卡；打开 / 所在文件夹 / 删除（点两下确认，
+  只删 `output/` 里的文件）。扫描和预览的解码都在后台做，只给选中的那一项解码；停在这一页时每 5 秒重扫一次（`AppShell::tick` 调 `AssetsPage::tick`）
 - `settings_page.rs` — 设置弹窗的内容：gpui-component 的 `Dialog` 里放组件自带的 `Settings`（左侧导航 + 右侧分组设置项，
   页面是 通用 / 模型 / 关于，快捷键在「通用」里，外观是分段按钮）。从标题栏的设置图标打开，
   不占侧栏位置；改动即时保存。标题栏的主题、置顶按钮保留，弹窗里的「主题」「窗口置顶」和它们是同一份状态；
@@ -96,11 +129,13 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   （2026-12-17：`vision` 里的云端调用和 `BackendType::BaiduAiStudio`、`settings.json` 的 `baidu_*` 字段、
   Agent 的 OCR 工具里的 `baidu`），以后不要再加云端模型的配置入口。旧设置文件里残留的 `baidu_token` 读取时被忽略，
   `selected_backend` 还指着它的话回落到默认引擎
-- `settings.rs`（`~/.miaocr` 配置）、`logging.rs`（run.log / panic.log）、`images.rs`（图片解码与渲染图转换；`logo()` 是编进程序的猫头图标，源文件是仓库根目录的 `assets/logo.png`，和 exe、托盘图标是同一个）
+- `settings.rs`（`~/.miaocr` 配置：`AppSettings`、`AgentConfig`、旧配置迁移）、`logging.rs`（`logs/run.log`、`logs/panic.log`）、
+  `images.rs`（图片解码与渲染图转换；`logo()` 是编进程序的猫头图标，源文件是仓库根目录的 `assets/logo.png`，和 exe、托盘图标是同一个）
 - `worker.rs`（把 `App::run` 放到后台线程并回传进度）、`ocr_worker.rs`（常驻 OCR 线程：选区、截屏、OCR）
 - `capture.rs` / `region_picker.rs` / `overlay.rs` — 框选与截屏（Windows 原生 GDI 覆盖层；其它平台全屏覆盖窗口）
 - `workbench/` — 页面共用小部件：页头、卡片、输入按钮条、拖放目标、线程数步进器、另存为；
-  `workbench/audio.rs` 是音频页用的（波形、电平条、状态标签、引擎 / 模型提示条）；
+  `workbench/audio.rs` 是音频页用的（波形、电平条、状态标签、引擎 / 模型提示条），里面的 `AudioPlayer` / `AudioHost`
+  是首页卡片和资产库共用的播放器（同一时间只放一段，页面实现 `AudioHost`、点卡片时调 `toggle`，进度它自己轮询）；
   `workbench/media.rs` 是对话里展示工具产出的卡片（音频卡、图片卡、文件卡，只管画，数据由页面传进来）
 
 ## 常用命令
@@ -114,8 +149,9 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 - **不要用 `-Only -Extra cli` 单独构建命令行**：选中的包不一样，共享依赖的特性集合也跟着变，会把半棵依赖树重编一遍
   （2026-12-17 踩过，好在各套产物互不覆盖，回到默认的构建不丢东西）。要编命令行就用默认的 `.\scripts\build.ps1`。
 - 命令行程序本身：`target\debug\miaocr-cli.exe list`、`miaocr-cli <能力> --help`、`miaocr-cli tts --text "…" -o out.wav`；
-  用法、`--json` 的输出、退出码见 `docs/cli.md`。它读真实的 `~/.miaocr`（模型、`agent_config.json`），
-  手工试的时候给 `-o` 或 `--out-dir` 指到 `.tmp`，别把产出写进用户的结果目录
+  用法、`--json` 的输出、退出码见 `docs/cli.md`。它读真实的 `~/.miaocr`（模型、`settings.json` 里的线程数和大模型接口），
+  不给 `-o` 时产出会写进用户的 `output/<今天>/`：手工试的时候给 `-o`、`--out-dir` 或 `--data-dir` 指到 `.tmp`，
+  别把试出来的东西混进用户的产出
 - 单测：`.\scripts\build.ps1 -Test -Extra modelhub,infer,apps,vision,audio`
   （或手动 `cargo test -p agent -p tools -p miaocr-cli -p miaocr-ui -p modelhub -p infer -p apps -p vision -p audio`）
 - 别用 `-Check`：check 和 build 的产物不通用，会从头再编一遍 MNN（15 分钟以上）；要看编译错误直接 build
@@ -136,7 +172,8 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   它比离线模型弱，同一句话听出来的字可能不一样）
   GPU 对比测试另加 `MIAOCR_TEST_GPU=1`，并且要让测试进程找得到 `DirectML.dll`（把 `target\debug` 加进
   `PATH`）；它会切换全局推理设备，必须单独跑：`cargo test -p vision --lib gpu_ -- --test-threads=1 --nocapture`
-- 调试启动参数：`--page <home|models|settings|应用 id>` 直接打开某页（`home` 是「问 AI」对话页，`chat` 是它的别名；应用 id 如 `ocr`、`matting`、
+- 调试启动参数：`--page <home|models|assets|settings|应用 id>` 直接打开某页（`home` 是「问 AI」对话页，`chat` 是它的别名；
+  `assets` 是资产库；应用 id 如 `ocr`、`matting`、
   `formula`、`table`、`asr`、`tts`、`snap-translate`、`idphoto`、`live-caption`）；`--open <文件>`（可重复）启动后交给对应页面
   （图片 → 文字识别，音频 → 语音识别，`.txt` / `.md` → 语音合成）；
   `--probe` 启动 1 秒后进入选区；`--settings`（等同 `--page settings`）启动后直接打开设置弹窗；
@@ -243,9 +280,10 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   只导入要测的函数（`use super::foo;`）。
 - `App::prompt_for_paths` / `prompt_for_new_path` 的接收器 `await` 结果是两层 `Result`
   （`Result<Result<Option<..>, Error>, Canceled>`）。
-- 程序是无终端的 GUI 子系统。**默认不记日志**（每条日志都是一次写文件，还会把 `run.log` 越撑越大）：
-  排查问题时用 `--log`、`MIAOCR_LOG=1` 或设置页「关于」里的「记录调试日志」打开，日志走 `~/.miaocr/run.log`
-  （`tail -f` 看），同时也写 stderr（从脚本启动时把输出重定向到文件就能拿到）；panic 始终写 `~/.miaocr/panic.log`。
+- 程序是无终端的 GUI 子系统。**默认不记日志**（每条日志都是一次写文件，还会把日志越撑越大）：
+  排查问题时用 `--log`、`MIAOCR_LOG=1` 或设置页「关于」里的「记录调试日志」打开，日志走 `~/.miaocr/logs/run.log`
+  （`tail -f` 看），同时也写 stderr（从脚本启动时把输出重定向到文件就能拿到）；panic 始终写 `~/.miaocr/logs/panic.log`
+  （数据目录根下如果有旧版本留下的 `run.log` / `panic.log`，那是以前的，程序不再往里写）。
   所有日志都经过 `logging::safe_eprint`，新加日志别直接 `eprintln!`。gpui 等依赖经 `log` 门面打的
   Info 及以上日志也接在同一个开关上（`logging::install_dependency_logger`）：gpui 内部出错只走 `log`
   （比如窗口更新途中平台回调要画一帧，报 `RefCell already borrowed`），不接上就无声无息。

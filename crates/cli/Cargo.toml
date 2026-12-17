@@ -38,9 +38,10 @@ serde_json = "1.0"
 vision = { path = "../vision" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# 控制台代码页设成 UTF-8；中止时结束子进程
+# 控制台代码页设成 UTF-8；中止时结束子进程；取系统本地时间（产出按本地日期分目录）
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

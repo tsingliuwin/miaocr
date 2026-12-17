@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context as _, Result};
 use apps::{AppMeta, AudioPayload, CancelToken, Input, Output, ParamDef, Progress};
@@ -14,6 +14,7 @@ use modelhub::PackStatus;
 use serde::Deserialize;
 
 use crate::args::{Device, Global, InputArg, Invocation, ModelsCommand};
+use crate::paths;
 use crate::protocol::{CommandResult, ErrorCode, FileKind, FileInfo, PackInfo};
 
 /// 初始化好的运行时。
@@ -28,6 +29,8 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 /// 从 stdin 读进来的输入落成的临时文件，退出时删掉。
 static TEMP_FILE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+/// 这次运行用的数据目录（`--data-dir` 可能改掉它），临时文件跟着它走。
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn log(message: &str) {
     if VERBOSE.load(Ordering::Relaxed) {
@@ -35,21 +38,20 @@ fn log(message: &str) {
     }
 }
 
-/// 数据目录：`~/.miaocr`，和喵Agent（`crates/ui/src/settings.rs` 的 `data_dir`）是同一条规则。
-fn default_data_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".miaocr")
+/// 临时文件目录：数据目录下的 `tmp`（界面启动时会把它清空）。
+fn tmp_dir() -> PathBuf {
+    let dir = DATA_DIR.get().map(|dir| dir.join("tmp")).unwrap_or_else(paths::tmp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// 初始化各个运行时：数据目录、模型中心、ONNX Runtime、音频引擎的日志、翻译用的大模型接口。
 pub fn init(global: &Global, started: Instant) -> Result<Runtime> {
     VERBOSE.store(global.verbose, Ordering::Relaxed);
-    let data_dir = global.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = global.data_dir.clone().unwrap_or_else(paths::data_dir);
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("建不了数据目录 {}", data_dir.display()))?;
+    let _ = DATA_DIR.set(data_dir.clone());
     let log: modelhub::LogFn = Arc::new(|message: &str| log(message));
     vision::init(data_dir.clone(), Arc::clone(&log), Arc::new(|| {}));
     modelhub::init(data_dir.join("models"), Arc::clone(&log));
@@ -59,7 +61,8 @@ pub fn init(global: &Global, started: Instant) -> Result<Runtime> {
         let message = message.strip_prefix("[audio] ").unwrap_or(message);
         audio_log(&format!("[audio] {message}"));
     }));
-    infer::init(global.threads.unwrap_or_else(|| threads_from_settings(&data_dir)));
+    let settings = read_settings(&data_dir);
+    infer::init(global.threads.unwrap_or_else(|| threads_or_default(settings.threads)));
     match global.device {
         Some(Device::Cpu) => infer::set_device(infer::Device::Cpu),
         Some(Device::Gpu) => infer::set_device(infer::Device::Gpu),
@@ -67,7 +70,7 @@ pub fn init(global: &Global, started: Instant) -> Result<Runtime> {
             infer::apply_env_device();
         }
     }
-    let llm = load_llm_config(&data_dir);
+    let llm = llm_config(&settings, &data_dir);
     apps::set_llm_config(apps::LlmConfig {
         base_url: llm.base_url,
         api_key: llm.api_key,
@@ -80,19 +83,25 @@ pub fn init(global: &Global, started: Instant) -> Result<Runtime> {
     Ok(Runtime { data_dir, started })
 }
 
-/// 推理线程数沿用喵Agent 设置里的（`settings.json` 的 `threads`，0 表示按核数）；
-/// 没装过程序或者没设置过就按核数。
-fn threads_from_settings(data_dir: &Path) -> usize {
-    #[derive(Deserialize)]
-    struct GuiSettings {
-        #[serde(default)]
-        threads: usize,
-    }
-    let threads = std::fs::read(data_dir.join("settings.json"))
+/// 喵Agent 的设置文件（`settings.json`）里命令行用得着的两项。
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SettingsFile {
+    /// 推理线程数，0 表示按核数。
+    threads: usize,
+    /// 大模型接口。旧版本的设置里没有这一项——那时它单独放在 `agent_config.json` 里，
+    /// 界面启动时才会并进来，所以这里要会回落。
+    agent: Option<LlmConfigFile>,
+}
+
+fn read_settings(data_dir: &Path) -> SettingsFile {
+    std::fs::read(data_dir.join("settings.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<GuiSettings>(&bytes).ok())
-        .map(|settings| settings.threads)
-        .unwrap_or(0);
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn threads_or_default(threads: usize) -> usize {
     if threads == 0 {
         infer::default_threads()
     } else {
@@ -100,9 +109,9 @@ fn threads_from_settings(data_dir: &Path) -> usize {
     }
 }
 
-/// 「截图翻译朗读」要的大模型接口：和喵Agent 读同一个 `agent_config.json`，默认值也相同。
+/// 「截图翻译朗读」要的大模型接口：和喵Agent 用同一份设置，默认值也相同。
 /// 不派生 `Debug`，免得哪天被整个打印出来。
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 struct LlmConfigFile {
     base_url: String,
@@ -120,17 +129,19 @@ impl Default for LlmConfigFile {
     }
 }
 
-fn load_llm_config(data_dir: &Path) -> LlmConfigFile {
+fn llm_config(settings: &SettingsFile, data_dir: &Path) -> LlmConfigFile {
     if std::env::var_os("MIAOCR_LLM_MOCK").is_some_and(|value| !value.is_empty()) {
         return LlmConfigFile {
             base_url: "mock://env".into(),
             ..LlmConfigFile::default()
         };
     }
-    std::fs::read(data_dir.join("agent_config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    settings.agent.clone().unwrap_or_else(|| {
+        std::fs::read(data_dir.join("agent_config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    })
 }
 
 /// 跑一次调用。出错不返回 `Err`，而是包成失败的 [`CommandResult`]（调用方照样按 JSON 输出）。
@@ -175,14 +186,12 @@ pub fn run(runtime: &Runtime, invocation: &Invocation, global: &Global) -> Comma
         Ok(Err(e)) => return failure(started, app.meta().id, ErrorCode::ModelError, format!("{e:#}")),
         Err(e) => return failure(started, app.meta().id, ErrorCode::ModelError, format!("{e:#}")),
     };
-    let out_dir = global
-        .out_dir
-        .clone()
-        .unwrap_or_else(|| runtime.data_dir.join("output"));
     let saver = Saver {
         app: app.meta().id,
         out: invocation.out.clone(),
-        out_dir: &out_dir,
+        out_dir: global.out_dir.as_deref(),
+        data_dir: &runtime.data_dir,
+        session: global.session.as_deref(),
     };
     match saver.save(output) {
         Ok((text, files)) => CommandResult::ok(app.meta().id, text, files, elapsed_ms(started)),
@@ -286,7 +295,7 @@ fn materialize<'a>(
     } else {
         extension
     };
-    let temp = std::env::temp_dir().join(format!("miaocr-cli-{}-stdin.{extension}", std::process::id()));
+    let temp = tmp_dir().join(format!("miaocr-cli-{}-stdin.{extension}", std::process::id()));
     std::fs::write(&temp, &bytes).with_context(|| format!("写不了临时文件 {}", temp.display()))?;
     let slot = TEMP_FILE.get_or_init(|| Mutex::new(None));
     if let Ok(mut slot) = slot.lock() {
@@ -375,7 +384,11 @@ impl Progress for CliProgress {
 struct Saver<'a> {
     app: &'static str,
     out: Option<PathBuf>,
-    out_dir: &'a Path,
+    /// `--out-dir` 指定的目录；没给就落到数据目录下 `output/<日期>` 里。
+    out_dir: Option<&'a Path>,
+    data_dir: &'a Path,
+    /// 会话 id，进了产出文件名（见 `paths`）。
+    session: Option<&'a str>,
 }
 
 enum Target {
@@ -468,7 +481,7 @@ impl Saver<'_> {
         match self.target("wav")? {
             Target::Stdout => {
                 // WAV 的写入函数只认路径：先落到临时文件，再原样抄到 stdout
-                let temp = std::env::temp_dir().join(format!("miaocr-cli-{}-out.wav", std::process::id()));
+                let temp = tmp_dir().join(format!("miaocr-cli-{}-out.wav", std::process::id()));
                 audio::wav::write(&temp, &pcm).context("写不出音频")?;
                 let bytes = std::fs::read(&temp).with_context(|| format!("读不了 {}", temp.display()))?;
                 let _ = std::fs::remove_file(&temp);
@@ -491,7 +504,8 @@ impl Saver<'_> {
         }
     }
 
-    /// 产出写到哪：`-o` 给了就用它（`-` 是 stdout），否则在结果目录里自动起名。
+    /// 产出写到哪：`-o` 给了就用它（`-` 是 stdout），`--out-dir` 给了就放进那个目录，
+    /// 否则落到数据目录下当天的 `output/<日期>` 里。文件名见 [`paths::output_file_name`]。
     fn target(&self, extension: &str) -> Result<Target> {
         match &self.out {
             Some(path) if path == Path::new("-") => Ok(Target::Stdout),
@@ -500,15 +514,14 @@ impl Saver<'_> {
                 Ok(Target::File(path.clone()))
             }
             None => {
-                std::fs::create_dir_all(self.out_dir)
-                    .with_context(|| format!("建不了结果目录 {}", self.out_dir.display()))?;
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                Ok(Target::File(self.out_dir.join(format!(
-                    "{}-{}-{}.{extension}",
-                    self.app,
-                    now.as_secs(),
-                    now.subsec_millis()
-                ))))
+                let at = SystemTime::now();
+                let name = paths::output_file_name(self.session, self.app, at);
+                let path = match self.out_dir {
+                    Some(dir) => paths::unused_path_in(dir, &name, extension),
+                    None => paths::next_output_path(self.data_dir, self.session, self.app, extension, at),
+                }
+                .with_context(|| format!("定不了 {} 的产出位置", self.app))?;
+                Ok(Target::File(path))
             }
         }
     }
@@ -674,7 +687,16 @@ mod tests {
         assert_eq!(parsed.api_key, "");
     }
 
-    /// 产出写进结果目录，文字原样返回。
+    fn tone() -> Output {
+        Output::Audio(AudioPayload {
+            samples: vec![0.0; 2400],
+            sample_rate: 2400,
+            source: "测试".into(),
+        })
+    }
+
+    /// 不指定位置时，产出落到数据目录下当天的 `output/<日期>` 里，文件名带着会话 id、能力和时分秒；
+    /// `--out-dir` 指定了就放进那个目录；文字原样返回。
     #[test]
     fn text_outputs_come_back_as_is_and_files_land_in_the_output_dir() {
         let dir = std::env::temp_dir().join(format!("miaocr-cli-test-{}", std::process::id()));
@@ -682,42 +704,64 @@ mod tests {
         let saver = Saver {
             app: "tts-test",
             out: None,
-            out_dir: &dir.join("out"),
+            out_dir: None,
+            data_dir: &dir,
+            session: Some("20261217-154102"),
         };
-        let (text, files) = saver
-            .save(Output::Audio(AudioPayload {
-                samples: vec![0.0; 2400],
-                sample_rate: 2400,
-                source: "测试".into(),
-            }))
-            .unwrap();
+        let (text, files) = saver.save(tone()).unwrap();
         assert_eq!(text, "");
         assert_eq!(files.len(), 1);
         let file = &files[0];
         assert_eq!(file.kind, FileKind::Audio);
         assert_eq!(file.seconds, Some(1.0));
-        assert!(file.path.to_string_lossy().contains("tts-test-"));
-        assert!(file.path.extension().is_some_and(|ext| ext == "wav"));
-        let pcm = audio::wav::read(&file.path).unwrap();
+        let path = &file.path;
+        assert!(path.starts_with(dir.join("output")), "{}", path.display());
+        assert_eq!(path.parent().unwrap().parent(), Some(dir.join("output").as_path()));
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("20261217-154102-tts-test-") && name.ends_with(".wav"),
+            "{name}"
+        );
+        let pcm = audio::wav::read(path).unwrap();
         assert_eq!(pcm.samples.len(), 2400);
 
         let (text, files) = saver.save(Output::Text("你好".into())).unwrap();
         assert_eq!(text, "你好");
         assert!(files.is_empty());
 
+        // 没有会话 id 时文件名只有能力和时分秒
+        let anonymous = Saver {
+            app: "tts-test",
+            out: None,
+            out_dir: None,
+            data_dir: &dir,
+            session: None,
+        };
+        let (_, files) = anonymous.save(tone()).unwrap();
+        let name = files[0].path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("tts-test-") && !name.starts_with("2026"), "{name}");
+
+        // `--out-dir`：直接放进指定的目录
+        let out_dir = dir.join("out");
+        let into_dir = Saver {
+            app: "tts-test",
+            out: None,
+            out_dir: Some(&out_dir),
+            data_dir: &dir,
+            session: Some("20261217-154102"),
+        };
+        let (_, files) = into_dir.save(tone()).unwrap();
+        assert_eq!(files[0].path.parent(), Some(out_dir.as_path()));
+
         // `-o` 不带扩展名时补上；带了别的扩展名就报错（现在只会写 WAV）
         let plain = Saver {
             app: "tts-test",
-            out: Some(dir.join("out").join("plain")),
-            out_dir: &dir.join("out"),
+            out: Some(out_dir.join("plain")),
+            out_dir: Some(&out_dir),
+            data_dir: &dir,
+            session: None,
         };
-        let (_, files) = plain
-            .save(Output::Audio(AudioPayload {
-                samples: vec![0.0; 2400],
-                sample_rate: 2400,
-                source: "测试".into(),
-            }))
-            .unwrap();
+        let (_, files) = plain.save(tone()).unwrap();
         assert!(files[0].path.to_string_lossy().ends_with("plain.wav"));
 
         let _ = std::fs::remove_dir_all(dir);
@@ -729,15 +773,34 @@ mod tests {
         let saver = Saver {
             app: "tts-test",
             out: Some(dir.join("x.mp3")),
-            out_dir: &dir,
+            out_dir: None,
+            data_dir: &dir,
+            session: None,
         };
-        let err = saver
-            .save(Output::Audio(AudioPayload {
-                samples: vec![0.0; 2400],
-                sample_rate: 2400,
-                source: "测试".into(),
-            }))
-            .unwrap_err();
+        let err = saver.save(tone()).unwrap_err();
         assert!(err.to_string().contains("只能存成 .wav"), "{err}");
+    }
+
+    /// 大模型接口以设置文件为准；设置里没有（旧版本单独放的 `agent_config.json`）就回落到旧文件。
+    #[test]
+    fn llm_config_comes_from_settings_and_falls_back_to_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("miaocr-cli-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let settings: SettingsFile = serde_json::from_str(r#"{"threads":3,"agent":{"model":"a","api_key":"k1"}}"#).unwrap();
+        let llm = llm_config(&settings, &dir);
+        assert_eq!(llm.model, "a");
+        assert_eq!(llm.api_key, "k1");
+        assert_eq!(llm.base_url, "https://api.deepseek.com");
+        assert_eq!(settings.threads, 3);
+
+        let without_agent: SettingsFile = serde_json::from_str(r#"{"threads":0}"#).unwrap();
+        assert!(without_agent.agent.is_none());
+        assert_eq!(llm_config(&without_agent, &dir).api_key, "", "没有旧文件就是默认值");
+
+        std::fs::write(dir.join("agent_config.json"), r#"{"api_key":"old"}"#).unwrap();
+        assert_eq!(llm_config(&without_agent, &dir).api_key, "old");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

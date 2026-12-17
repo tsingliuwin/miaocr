@@ -1,6 +1,6 @@
 // 无条件 GUI 子系统：debug 构建也不弹终端。日志与 panic 全走文件，而且默认不记日志：
 // 排查问题时用 `--log`（或环境变量 MIAOCR_LOG=1、设置里的「记录调试日志」）打开，
-// 写到 ~/.miaocr/run.log，tail -f 就能看实时输出；panic 始终写 panic.log。
+// 写到 ~/.miaocr/logs/run.log，tail -f 就能看实时输出；panic 始终写 logs/panic.log。
 #![windows_subsystem = "windows"]
 
 //! 喵Agent 的 GPUI 前端入口（gpui-kit 0.13）。
@@ -18,6 +18,7 @@ use smol::Timer;
 
 mod agent_bridge;
 mod app;
+mod assets_page;
 mod capture;
 mod icons;
 mod images;
@@ -31,6 +32,7 @@ mod platform;
 mod popup;
 #[cfg(target_os = "windows")]
 mod region_picker;
+mod session;
 mod settings;
 mod settings_page;
 mod tray;
@@ -51,6 +53,10 @@ fn main() {
     logging::set_enabled(logging::requested(&args));
     // gpui 内部的报错只走 log 门面，接进同一个开关里
     logging::install_dependency_logger();
+    // 旧版本单独放的 agent_config.json 并进 settings.json（里面有 API Key，不留第二份）
+    AppSettings::migrate();
+    // 上次运行留下的临时文件（问 AI 截的整屏图、命令行的中转文件）清掉；刚写的可能有人在用，留着
+    miaocr_cli::paths::clear_tmp_in(&settings::data_dir());
     let probe = args.iter().any(|a| a == "--probe");
     // --no-focus：窗口照常打开，但不抢前台的焦点（后台启动、脚本验证时用）
     let no_focus = args.iter().any(|a| a == "--no-focus");
@@ -229,6 +235,7 @@ fn start_route(args: &[String]) -> Route {
     };
     match args.get(index + 1).map(String::as_str) {
         Some("models") => Route::Models,
+        Some("assets") => Route::Assets,
         // 设置是弹窗，由 open_settings_at_start 打开；这里只要有一页垫着
         Some("settings") => Route::Home,
         // 首页就是对话页，两个名字都认
@@ -273,6 +280,7 @@ fn route_label(route: &Route) -> &'static str {
         Route::Home => "home",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
         Route::Models => "models",
+        Route::Assets => "assets",
     }
 }
 

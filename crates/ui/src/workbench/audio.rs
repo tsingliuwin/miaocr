@@ -1,9 +1,10 @@
 //! 音频页面（语音识别、语音合成）共用的小部件：带标签的控件行、下拉选择、
-//! 模型包和引擎的提示条、波形、电平条、文件拖放。
+//! 模型包和引擎的提示条、波形、电平条、文件拖放；还有对话卡片和资产库共用的播放器。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use audio::{Pcm, Playback};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
@@ -11,6 +12,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
+use smol::Timer;
 
 use super::pack_tag;
 use crate::app::{h_flex, v_flex};
@@ -334,6 +336,128 @@ pub(crate) fn format_duration(seconds: f64) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// 音频卡的波形分多少段。
+pub(crate) const WAVE_BUCKETS: usize = 160;
+/// 放音的时候进度多久刷新一次。
+pub(crate) const PLAY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// 正在放的一段音频：是哪一条（`K` 由页面定：首页是消息和产出的序号，资产库是文件路径）和播放句柄。
+pub(crate) struct Playing<K> {
+    key: K,
+    playback: Playback,
+}
+
+/// 一个页面的播放状态。同一时间只放一段；句柄一丢，原来那段就停了。
+/// 首页的卡片和资产库共用，页面要实现 [`AudioHost`]。
+pub(crate) struct AudioPlayer<K> {
+    playing: Option<Playing<K>>,
+    /// 每点一次加一：等播放设备的那一小会儿里用户可能改了主意，用它作废迟到的那次启动。
+    generation: u64,
+}
+
+impl<K> Default for AudioPlayer<K> {
+    fn default() -> Self {
+        Self {
+            playing: None,
+            generation: 0,
+        }
+    }
+}
+
+/// 用得上播放器的页面。播放的进度由 [`AudioPlayer::toggle`] 自己每 100 毫秒问一次，页面不用管。
+pub(crate) trait AudioHost: Sized + 'static {
+    /// 正在放的是哪一条。
+    type Key: PartialEq + Clone + 'static;
+    fn player(&mut self) -> &mut AudioPlayer<Self::Key>;
+    /// 打开播放设备失败了。
+    fn playback_failed(&mut self, message: String, cx: &mut Context<Self>);
+}
+
+impl<K: PartialEq> AudioPlayer<K> {
+    /// 这一条正在放的话，放它的那个句柄。
+    pub(crate) fn playing(&self, key: &K) -> Option<&Playback> {
+        self.playing
+            .as_ref()
+            .filter(|playing| playing.key == *key)
+            .map(|playing| &playing.playback)
+    }
+
+    /// 停掉正在放的（句柄一丢声音就停）。等设备的那次启动也作废。
+    pub(crate) fn stop(&mut self) {
+        self.playing = None;
+        self.generation += 1;
+    }
+}
+
+impl<K: PartialEq + Clone + 'static> AudioPlayer<K> {
+    /// 点了播放 / 暂停：正在放的这条就停；否则停掉别的、放这条。打开播放设备可能要等一下，
+    /// 放到后台去；句柄回来之前不显示成「播放中」。
+    pub(crate) fn toggle<P: AudioHost<Key = K>>(
+        &mut self,
+        key: K,
+        pcm: Arc<Pcm>,
+        cx: &mut Context<P>,
+    ) {
+        if self.playing(&key).is_some() {
+            self.stop();
+            cx.notify();
+            return;
+        }
+        self.stop();
+        let generation = self.generation;
+        let task = cx.background_spawn(async move {
+            audio::play(&pcm, None::<Box<dyn FnOnce() + Send>>).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let playback = match task.await {
+                Ok(playback) => playback,
+                Err(message) => {
+                    let _ = this.update(cx, |page, cx| page.playback_failed(message, cx));
+                    return;
+                }
+            };
+            // 等设备的时候用户可能停了、或者点了别的：这次启动作废（句柄一丢就停）
+            let started = this
+                .update(cx, |page, cx| {
+                    let player = page.player();
+                    if player.generation != generation {
+                        return false;
+                    }
+                    player.playing = Some(Playing { key, playback });
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+            loop {
+                Timer::after(PLAY_TICK).await;
+                let alive = this
+                    .update(cx, |page, cx| page.player().tick(cx))
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 放音的时候隔一会儿调一次：放完了把句柄收掉。返回还在不在放。
+    pub(crate) fn tick<P: 'static>(&mut self, cx: &mut Context<P>) -> bool {
+        let alive = self
+            .playing
+            .as_ref()
+            .is_some_and(|playing| playing.playback.is_playing());
+        if !alive {
+            self.playing = None;
+        }
+        cx.notify();
+        alive
     }
 }
 

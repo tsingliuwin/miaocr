@@ -24,7 +24,6 @@ use smol::Timer;
 
 use crate::app::{h_flex, v_flex};
 use crate::logging::tlog;
-use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, engine_banner, format_duration, level_meter, page_header, packs_banner,
     save_text, section_title, status_chips, HINT_WINDOW,
@@ -177,7 +176,6 @@ fn rms(samples: &[f32]) -> f32 {
 }
 
 pub struct LiveCaptionPage {
-    settings: Entity<AppSettings>,
     session: Session,
     /// 识别线程的事件；没有线程在跑的时候是 `None`。
     events: Option<Receiver<CaptionEvent>>,
@@ -195,9 +193,8 @@ pub struct LiveCaptionPage {
 }
 
 impl LiveCaptionPage {
-    pub fn new(settings: Entity<AppSettings>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let page = Self {
-            settings,
             session: Session::Idle,
             events: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -393,7 +390,7 @@ impl LiveCaptionPage {
         } else {
             caption::timestamped_text(&self.lines)
         };
-        save_text(&self.settings, text, &format!("实时字幕.{ext}"), cx);
+        save_text(text, &format!("实时字幕.{ext}"), cx);
     }
 
     fn show_hint(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {

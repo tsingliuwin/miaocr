@@ -25,7 +25,6 @@ use smol::Timer;
 
 use crate::app::{h_flex, v_flex};
 use crate::logging::tlog;
-use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, engine_banner, format_duration, labeled_row, packs_banner, page_header,
     select_control, status_chips, track_file_drops, waveform, FileDrop, ParamPick, HINT_WINDOW,
@@ -71,7 +70,6 @@ struct SynthResult {
 }
 
 pub struct TtsPage {
-    settings: Entity<AppSettings>,
     params: Params,
     text: Entity<TextareaState>,
     speed: Entity<SliderState>,
@@ -147,7 +145,7 @@ fn has_cjk(text: &str) -> bool {
 
 impl TtsPage {
     /// `window` 用来创建文字输入框。
-    pub fn new(window: &mut Window, settings: Entity<AppSettings>, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let text = cx
             .new(|cx| TextareaState::new(window, cx).placeholder("输入要朗读的文字，中英文都可以"));
         let speed = cx.new(|_| {
@@ -158,7 +156,6 @@ impl TtsPage {
                 .default_value(1.0)
         });
         let page = Self {
-            settings,
             params: app_meta()
                 .map(|meta| meta.params.defaults())
                 .unwrap_or_default(),
@@ -413,7 +410,7 @@ impl TtsPage {
             return;
         };
         let pcm = (*result.pcm).clone();
-        let dir = self.settings.read(cx).output_dir();
+        let dir = crate::settings::output_dir_today();
         let stem: String = result
             .text
             .chars()

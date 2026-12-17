@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ToolSchema;
 
 /// 工具产出里给人看的东西：一段音频、一张图、一个文件。界面把它画成卡片，
-/// 模型只拿到一句说明（见 [`ToolOutput::text`]）。
-#[derive(Debug, Clone, Default, PartialEq)]
+/// 模型只拿到一句说明（见 [`ToolOutput::text`]）。能存成 JSON：会话文件里记着它，下次启动还原成卡片。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
     pub kind: ArtifactKind,
     pub path: PathBuf,
@@ -26,7 +27,8 @@ pub struct Artifact {
     pub seconds: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Image,
     Audio,

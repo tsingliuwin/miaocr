@@ -21,6 +21,8 @@ image = "0.25"
 log = "0.4"
 infer = { path = "../infer" }
 llm = { path = "../llm" }
+# 只用它的库：数据目录的布局（`paths`）和命令行的参数定义，界面和命令行共用一份
+miaocr-cli = { path = "../cli" }
 modelhub = { path = "../modelhub" }
 screenshots = "0.8"
 serde = { version = "1.0", features = ["derive"] }

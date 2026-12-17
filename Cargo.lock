@@ -142,6 +142,7 @@ name = "agent"
 version = "0.1.0"
 dependencies = [
  "llm",
+ "serde",
  "serde_json",
 ]
 
@@ -5346,6 +5347,7 @@ dependencies = [
  "libloading",
  "llm",
  "log",
+ "miaocr-cli",
  "modelhub",
  "raw-window-handle",
  "screenshots",

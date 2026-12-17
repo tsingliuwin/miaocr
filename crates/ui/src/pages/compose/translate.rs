@@ -30,7 +30,6 @@ use crate::app::{h_flex, v_flex};
 use crate::images::{self, PREVIEW_EDGE};
 use crate::logging::tlog;
 use crate::ocr_worker::OcrJob;
-use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, drop_placeholder, format_duration, input_actions, labeled_row, page_header,
     pack_tag, select_control, state_tag, track_drops, waveform, ImageInput, ItemProgress,
@@ -102,7 +101,6 @@ enum StepValue {
 
 pub struct TranslatePage {
     jobs: Sender<OcrJob>,
-    settings: Entity<AppSettings>,
     image: Option<Arc<DynamicImage>>,
     label: String,
     /// 输入图片的渲染缓存。
@@ -129,7 +127,6 @@ pub struct TranslatePage {
 impl TranslatePage {
     pub fn new(
         jobs: Sender<OcrJob>,
-        settings: Entity<AppSettings>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -145,7 +142,6 @@ impl TranslatePage {
         });
         let page = Self {
             jobs,
-            settings,
             image: None,
             label: String::new(),
             preview: None,
@@ -560,7 +556,7 @@ impl TranslatePage {
             return;
         };
         let pcm = (*speech.pcm).clone();
-        let dir = self.settings.read(cx).output_dir();
+        let dir = crate::settings::output_dir_today();
         let stem: String = self
             .translation
             .value
@@ -1076,9 +1072,7 @@ fn text_block(text: &str, id: &'static str) -> AnyElement {
 }
 
 fn llm_config_mtime() -> Option<SystemTime> {
-    std::fs::metadata(crate::settings::data_dir().join("agent_config.json"))
-        .and_then(|m| m.modified())
-        .ok()
+    crate::settings::settings_mtime()
 }
 
 // ── 后台线程 ───────────────────────────────────────────────────────────────

@@ -845,7 +845,7 @@ impl OcrPage {
         } else {
             format!("{stem} 识别结果.txt")
         };
-        save_text(&self.settings, text, &name, cx);
+        save_text(text, &name, cx);
     }
 
     fn clear_result(&mut self, cx: &mut Context<Self>) {

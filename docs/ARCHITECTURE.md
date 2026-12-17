@@ -55,20 +55,23 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 │   ├── src/protocol.rs    --json 时 stdout 上的那个对象、list --json 的能力清单（问 AI 的工具按同一份结构读）
 │   ├── src/args.rs        参数 ↔ 调用描述（Invocation / Global），两边共用；子命令和开关由 AppMeta 生成
 │   ├── src/runner.rs      初始化运行时、调 App::run、把产出存成文件
+│   ├── src/paths.rs       数据目录的布局（logs / sessions / output / tmp 各在哪）、本地时间、产出文件怎么起名；界面也用它
 │   ├── src/client.rs      起子进程读结果（问 AI 的工具用这一块），能中止
 │   └── src/main.rs        薄薄的一层：解析 → 执行 → 输出
 ├── crates/ui              界面（图形程序，crate 名 miaocr-ui，产物 miaocr.exe）
-│   ├── main.rs            启动：日志钩子、运行时初始化、开窗、启动参数
+│   ├── main.rs            启动：日志钩子、旧配置迁移、清临时目录、运行时初始化、开窗、启动参数
 │   ├── app.rs             根视图 AppShell：标题栏 + 通栏侧栏（底部品牌区）+ 路由
 │   ├── pages/{ocr,asr,tts,tool}.rs  文字识别 / 语音识别 / 语音合成专页，其余应用共用通用工作台
 │   ├── pages/chat.rs      首页：「问 AI」对话页，工具产出的语音、图片直接摆在对话里；pages/compose/{translate,live}.rs  截图翻译朗读 / 实时字幕
+│   ├── session.rs         会话记录：一个会话一个 JSONL（sessions/<会话id>.jsonl），只管读写，不认识界面
+│   ├── assets_page.rs     资产库：递归扫 output/，列表 + 预览（音频能放、图片能看、文档显示开头）
 │   ├── agent_bridge.rs    问 AI 的界面桥：系统提示词快照、一轮对话的执行与事件（TurnObserver）
 │   ├── models_page.rs    模型管理
 │   ├── settings_page.rs  设置弹窗（标题栏的设置图标打开；Dialog + 组件的 Settings）
 │   ├── {worker,ocr_worker}.rs  通用后台执行 / 常驻 OCR 线程
 │   ├── {capture,region_picker,overlay}.rs  框选与截屏
 │   ├── {tray,popup}.rs    托盘图标 + 全局快捷键（独立线程）、截图识别结果浮窗（独立窗口）
-│   └── workbench/         页面共用小部件（media.rs 是对话里的音频卡、图片卡、文件卡）
+│   └── workbench/         页面共用小部件（media.rs 是对话里的音频卡、图片卡、文件卡；audio.rs 里有首页和资产库共用的播放器）
 ├── 3rd_party/{ocr-rs,oar-ocr}   内置 MNN / ONNX 推理引擎（第三方源码）
 ├── docs/                  方案 + 系统提示词 + 命令行用法 + 本文件
 └── scripts/               构建 / 打包脚本
@@ -355,8 +358,13 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
   模型先给文字、再调 `app_tts`。
 - 命令行程序按「和喵Agent同目录的 `miaocr-cli.exe`」找（环境变量 `MIAOCR_CLI` 可以指到别处，留给测试）；
   找不到就明确报错，不悄悄退回进程内。
-- 结果目录由设置里的「结果保存目录」决定，通过 `--out-dir` 交给命令行；默认是数据目录下的 `~/.miaocr/output`；
-  设置里另选的目录启动时和之后每隔几秒（`sync_external_config`）都会推给工具。
+- 产出不用界面指定目录：命令行程序自己放进数据目录下当天的 `output/<日期>/`，文件名以当前的会话 id 开头
+  （`tools::set_session` → `--session`，见下面「数据目录」）。
+- 每一轮都记进会话文件（`session.rs`）：发第一句话时才建 `sessions/<会话id>.jsonl`（会话 id 是会话开始的时刻），
+  之后每条消息、每次工具调用和结果、每轮新加进模型历史的消息各记一行，写完就 flush。「新对话」收掉当前文件，
+  下一句再开新的。启动时读回最新的一个会话，把记录重放成消息列表、把历史接上，然后接着写进同一个文件
+  （所以恢复之后工具产出的文件名还是同一个会话 id）；文件已经不在的产出不带回来，程序中途被关掉的那一轮
+  补一句「没有答完」，没等到结果的工具标成「已停止」。会话文件不清理，也没有列表界面。
 - 代价：每次调用多出「起进程 + 加载模型」的时间（语音合成约 3.8 秒，几乎全在加载 390 MB 的 Kokoro 模型；
   OCR 一张图 0.5 秒）。好处：原生模型代码出问题只废掉这一次调用，不会带崩界面；子进程能杀，「停止」第一次
   真正能打断正在跑的工具。以后嫌慢，加一个常驻服务让 `miaocr-cli` 自动连过去，调用方式不变。
@@ -434,13 +442,14 @@ call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliar
 cargo build -p miaocr-ui -p miaocr-cli
 cargo run -p miaocr-ui
 
-# 命令行（读真实的 ~/.miaocr；试的时候把产出指到别处）
+# 命令行（读真实的 ~/.miaocr：模型、settings.json；产出默认进 ~/.miaocr/output/<日期>/，
+#            试的时候给 --data-dir .tmp\… 或 -o 指到别处，别写进用户的产出目录）
 target\debug\miaocr-cli list --json
 target\debug\miaocr-cli tts --text "床前明月光" -o .tmp\jingye.wav
 target\debug\miaocr-cli ocr shot.png --json
 
 # 调试开关：
-#   --page <id>   直接打开某一页：home / models / settings 或某个应用的 id（ocr、matting、
+#   --page <id>   直接打开某一页：home / models / assets（资产库）/ settings 或某个应用的 id（ocr、matting、
 #                 superres、tagging、classify、formula、table、asr、tts），配合截图逐页检查
 #   --open <文件> 启动后把文件交给能处理它的页面（图片 → 文字识别，音频 → 语音识别，.txt / .md → 语音合成；可重复）
 #   --probe       启动 1 秒后进入选区，结束即退出，用来单独验证选区覆盖层
@@ -451,7 +460,7 @@ target\debug\miaocr-cli ocr shot.png --json
 #   --no-tray     不启动托盘和全局快捷键（调试脚本用，免得抢走用户自己那份程序的快捷键）
 #   --popup <文字>  启动后弹一个显示这段文字的结果浮窗（验证浮窗用）
 #   --snip        启动后直接走一遍截图识别；配合环境变量 MIAOCR_SNIP_REGION=x,y,w,h（物理像素）就不弹选区
-#   --log         打开调试日志（默认不记日志），写到 ~/.miaocr/run.log
+#   --log         打开调试日志（默认不记日志），写到 ~/.miaocr/logs/run.log
 ```
 
 需要真实模型的测试默认跳过。设置 `MIAOCR_TEST_MODELS=1` 并指定素材后才会跑：
@@ -481,7 +490,7 @@ $env:MIAOCR_TEST_AUDIO_DIR = "<放着 zh.mp3 / zh.flac / zh.ogg / zh.m4a 的目�
 推理设备：`MIAOCR_DEVICE=gpu` 让 ONNX 模型走 DirectML，`MIAOCR_DEVICE=cpu` 强制 CPU；不设就是默认的 CPU
 （见下面「推理设备」）。
 调试日志：默认不记；`MIAOCR_LOG=1`（或启动参数 `--log`、设置页「关于」里的「记录调试日志」开关）打开后写
-`~/.miaocr/run.log`，`MIAOCR_LOG=0` 用来压掉设置里的开关。优先级是 `--log` > `MIAOCR_LOG` > 设置。
+`~/.miaocr/logs/run.log`，`MIAOCR_LOG=0` 用来压掉设置里的开关。优先级是 `--log` > `MIAOCR_LOG` > 设置。
 
 只跑某一个：`cargo test -p vision --lib recognizes_a_table -- --nocapture`（要先 call `vcvars64.bat`）。
 带 `EXPECT` 的变量给了就逐字核对结果，不给只打印。
@@ -510,7 +519,7 @@ DirectML 能初始化、极简模型能跑，说明接法本身是对的；真�
 
 ```powershell
 $env:PATH = "target\debug;$env:PATH"       # 进程要能找到 DirectML.dll（build.ps1 会把它放到这儿）
-$env:MIAOCR_DEVICE = "gpu"; .\target\debug\miaocr.exe --no-tray --log  # 界面上不显示推理设备；run.log 里有「推理设备：…」一行
+$env:MIAOCR_DEVICE = "gpu"; .\target\debug\miaocr.exe --no-tray --log  # 界面上不显示推理设备；logs\run.log 里有「推理设备：…」一行
 
 # 跑 CPU / GPU 对比测试（要真实模型；切换了全局设备，必须单独跑、单线程）
 $env:MIAOCR_TEST_MODELS = "1"; $env:MIAOCR_TEST_IMAGE = "<一张照片>"; $env:MIAOCR_TEST_GPU = "1"
@@ -535,9 +544,32 @@ GPU 模式下加载或推理失败会直接报错，并提示「去掉环境变�
 5. **产物完整性标签**：沙箱里构建的 exe 带 Low 完整性标签会导致运行时写文件失败，
    `build.ps1` / `package.ps1` 会自动修复。
 
-数据目录是 `~/.miaocr/`：`settings.json`（界面与引擎设置）、`agent_config.json`（问 AI）、
-`models/`（模型包，含 `engine/audio/` 下的音频引擎）、`run.log`（调试日志，默认不写）、
-`panic.log`（崩溃信息，始终写）。
+### 数据目录
+
+数据目录是 `~/.miaocr/`，布局定义在 `crates/cli/src/paths.rs`（`miaocr_cli::paths`，界面和命令行共用这一份；
+命令行的 `--data-dir` 可以指到别处）：
+
+```text
+~/.miaocr/
+├── settings.json   设置，含「问 AI」的大模型接口（agent 一项：接口地址、API Key、模型）
+├── logs/           run.log（调试日志，默认不写）、panic.log（崩溃信息，始终写）
+├── sessions/       <会话id>.jsonl，一次对话一个文件（见 §3「问 AI」）
+├── output/         产出，按日期分目录：<日期>/<会话id->模块-时分秒[-序号].<扩展名>
+├── tmp/            临时文件：问 AI 截的整屏图、命令行从 stdin 读进来的输入；界面启动时清掉放了 10 分钟以上的
+└── models/         模型包，含 engine/audio/ 下的音频引擎
+```
+
+- **配置合并**：大模型接口原来单独放在 `agent_config.json`，现在在 `settings.json` 的 `agent` 里。
+  界面启动时调一次 `AppSettings::migrate()`：`agent` 还没有、旧文件在，就导入、写回 `settings.json`，
+  写成功后删掉旧文件（里面有 API Key，不留第二份）；设置里已经有 `agent`、旧文件读不懂、或者
+  `settings.json` 读不懂时什么都不动。读取规则两边一致：设置里有 `agent` 就用它，没有就回落到旧的
+  `agent_config.json`（界面 `AgentConfig::load()`，命令行 `runner.rs`）——只升级了命令行、界面还没启动过时靠它。
+  旧设置文件里残留的 `output_dir`（原来的「结果保存目录」）读取时被忽略。
+- **产出的文件名**是 `会话id-模块-唯一串`：会话 id 是会话开始的时刻（`20261217-154102`），「问 AI」调工具时
+  通过 `--session` 带上；不在对话里产生的（命令行直接调用）没有这一段。模块是能力的 id（`tts`、`snap-translate`），
+  唯一串是产出时刻的时分秒，同一秒里同一个能力再产出一个就加 `-2`、`-3`。时间都按本地时间算。
+  各工具页手动「另存为」的对话框从当天的产出目录开始，文件名还是按内容起的（`静夜思.wav`）。
+- **资产库**（`assets_page.rs`）递归扫描 `output/`，所以旧版本平铺在 `output/` 根下的文件照样看得到。
 
 ### 打包与发版
 
@@ -569,22 +601,22 @@ Release 的 tag，发新版时要一起改。
 | `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）已接线但没进界面：GT 730 上真实模型跑不了，只留 `MIAOCR_DEVICE=gpu` 实验开关（见 §6「推理设备」） |
 | 打包与发版（`package.ps1`、`release.yml`） | ✅ 本地 `package.ps1` 全量跑通（约 16 分钟）：release 构建 + 音频引擎 + 两个 zip；打包目录里的程序启动后能找到 `audio-engine\` 里的引擎。GitHub Actions 的工作流改了，还没在远端跑过 |
 | `apps`：注册表、`AppMeta` / `ParamSchema` / `Input` / `Output` | ✅ 12 个应用：文字识别、图片去背景、图像超分、图片打标、图片分类、公式识别、表格识别、语音识别、语音合成、截图翻译朗读、证件照、实时字幕 |
-| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置弹窗 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
+| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、资产库、设置弹窗 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页；资产库在侧栏「管理」里，列表 + 预览，音频能放、图片能看、文档显示开头，能打开 / 找到所在文件夹 / 删除（浅色 / 深色截图核对过） |
 | vision（7 引擎 + 检测 + 安装；PP-OCRv6 small，v5 自动回落）| ✅ 模型下载已改走 modelhub；新增 `ocr_line`（只识别不检测） |
 | 视觉模型 `vision/src/models` | ✅ 去背景（IS-Net、U²-Netp）、超分（Real-ESRGAN ×4）、打标（WD14 v3）、图片分类（中文 CLIP）、公式识别（TexTeller）、表格识别（SLANet-plus + PP-OCR），均在真实模型与界面上验证 |
 | 图片描述 | ⏸ 首版不纳入：能在 CPU 上流畅运行的小模型（ViT-GPT2、BLIP 等）只输出英文描述，效果一般；图片理解留到接入多模态大模型的「问 AI」 |
 | agent（提示词组装 + 循环 + 工具调用 + 真实参数 schema）| ✅ `run_turn_observed` 让界面能看到每次工具调用并随时停止；工具结果带产物（`ToolOutput` / `Artifact`），进历史的只有文字 |
 | 命令行 `miaocr-cli`（`crates/cli`） | ✅ 每个能一次跑完的应用一个子命令，由注册表生成；`list`、`models list/download/remove/verify`、`--json`、`-` 读 stdin、`-o -` 写 stdout、缺模型时报 `missing_packs` 并给出下载命令。实测（debug 构建、真实模型）：`models list` 76 毫秒，OCR 一张图 0.5 秒，去背景 2.3 秒，语音识别 5.7 秒音频 2.2 秒，语音合成 5.7 秒音频 7.6 秒（其中加载模型约 3 秒） |
-| 问 AI 界面 + 应用注册成 Agent 工具（`tools::AppToolAdapter`） | ✅ 应用工具是 `miaocr-cli` 的客户端；工具产出的音频、图片在对话里是能放、能点开的卡片，助手回复按 Markdown 排版，新消息到了滚到底。模拟接口下端到端验证（2026-12-17：问 AI → `app_tts` / `app_superres` → 命令行 → 卡片，浅色 / 深色截图都核对过；点「停止」后命令行子进程被结束、不留孤儿进程）。真实大模型接口还没用真 Key 跑过 |
+| 问 AI 界面 + 应用注册成 Agent 工具（`tools::AppToolAdapter`） | ✅ 应用工具是 `miaocr-cli` 的客户端；工具产出的音频、图片在对话里是能放、能点开的卡片，助手回复按 Markdown 排版，新消息到了滚到底。模拟接口下端到端验证（2026-12-17：问 AI → `app_tts` / `app_superres` → 命令行 → 卡片，浅色 / 深色截图都核对过；点「停止」后命令行子进程被结束、不留孤儿进程）。每一轮都记进 `sessions/<会话id>.jsonl`，启动时恢复上一次的对话并接着写：模拟接口下验证过（对话 → 会话文件里的各种记录 → 产出文件名带会话 id → 重启后对话和卡片原样恢复 → 再问一轮续写进同一个文件）。真实大模型接口还没用真 Key 跑过 |
 | Windows 原生选区（截图覆盖层 + 压暗 + 十字线 + 放大镜，多屏）| ✅ |
-| 单元测试 | ✅ 2026-12-17 全量 213 项通过（agent 24、apps 32、tools 14、ui 26、miaocr-cli 22、infer 14、modelhub 9、vision 50、audio 22，另有 5 个音频集成测试（含流式识别）和 1 个冒烟测试） |
+| 单元测试 | ✅ 2026-12-17 全量 237 项通过（agent 24、apps 32、tools 14、ui 42、miaocr-cli 30、infer 14、modelhub 9、vision 50、audio 22，另有 5 个音频集成测试（含流式识别）和 1 个冒烟测试） |
 | 音频引擎 `audio-engine`（sherpa-onnx 2.0.4 子进程，行式 JSON 协议） | ✅ 命令行与协议两种用法；转写、合成、VAD、取消都已验证 |
 | `audio` crate（引擎客户端、解码、重采样、WAV、录音、播放） | ✅ cpal 录音 / 播放在各自线程；集成测试需真实引擎（默认跳过） |
 | 语音识别页 / 语音合成页 | ✅ 文件与录音转写（时间戳、TXT / SRT 导出）、音色与语速、试听、保存 WAV |
 | 流式识别（Zipformer）+ 实时字幕页 | ✅ 只支持中英文；用回放音频文件端到端验证，真实麦克风还没试 |
 | 组合应用：截图翻译朗读、证件照 | ✅ 截图翻译朗读三步在模拟翻译下验证；证件照只试过合成的人像，没试过真实照片 |
 | 托盘、全局快捷键、截图识别结果浮窗 | ✅ 图标、注册、点关闭后窗口隐藏（屏幕和任务栏上都不留，程序继续运行）、重新显示、退出、固定区域的截图识别都验证过；托盘菜单的点击和真实快捷键触发需要真人操作，没有自动验证；从托盘恢复后关闭按钮显示正常、也不会先闪一帧旧画面都验证过（让关闭按钮停在悬停状态下藏窗口，再走和托盘左键相同的「显示 + 激活」路径恢复，连拍屏幕上实际画面逐帧核对，并拿旧构建对照） |
-| 调试日志 | ✅ 默认不记（连 `run.log` 都不创建）；`--log` / `MIAOCR_LOG=1` / 设置页开关打开后才写，心跳也只在这时跑；五种组合都用空数据目录实测过 |
+| 调试日志 | ✅ 默认不记（连 `logs/run.log` 都不创建）；`--log` / `MIAOCR_LOG=1` / 设置页开关打开后才写，心跳也只在这时跑；五种组合都用空数据目录实测过。日志和崩溃信息在 `logs/` 下 |
 | macOS / Linux 选区 | ⏳ 仍用全屏截图覆盖窗口 |
 
 ### 这次不做（记下来，免得重复讨论）

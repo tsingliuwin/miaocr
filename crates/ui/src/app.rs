@@ -17,6 +17,7 @@ use smol::Timer;
 
 use apps::{AppId, Category};
 
+use crate::assets_page::AssetsPage;
 use crate::icons::icon_for;
 use crate::logging::tlog;
 use crate::models_page::ModelsPage;
@@ -32,9 +33,6 @@ use crate::settings::{AppSettings, ThemeSetting};
 use crate::tray::{self, Hotkey, TrayAction};
 use crate::settings_page::SettingsPage;
 use crate::win_top;
-
-/// 根视图的弱引用：结果浮窗这种不在主窗口里的界面要借它跳转页面。
-static SHELL: std::sync::Mutex<Option<WeakEntity<AppShell>>> = std::sync::Mutex::new(None);
 
 /// 有专用页面的应用：文字识别（引擎选择、实时选区）、语音识别、语音合成、
 /// 截图翻译朗读（流水线）、实时字幕。其余应用都走通用工作台。
@@ -52,6 +50,8 @@ pub enum Route {
     Home,
     Tool(AppId),
     Models,
+    /// 资产库：看、听各个产出。
+    Assets,
 }
 
 /// 侧栏里的一块：带标题的分组，或者不带标题的菜单。
@@ -105,6 +105,7 @@ pub struct AppShell {
     chat: Entity<ChatPage>,
     tools: HashMap<AppId, Entity<ToolPage>>,
     models: Entity<ModelsPage>,
+    assets: Entity<AssetsPage>,
     settings_page: Entity<SettingsPage>,
     /// 上次看到的模型中心版本号，变了才重绘状态条。
     hub_version: u64,
@@ -137,13 +138,13 @@ impl AppShell {
     ) -> Self {
         let sidebar_collapsed = settings.read(cx).sidebar_collapsed;
         let ocr = cx.new(|cx| OcrPage::new(jobs.clone(), settings.clone(), cx));
-        let asr = cx.new(|cx| AsrPage::new(settings.clone(), cx));
-        let tts = cx.new(|cx| TtsPage::new(window, settings.clone(), cx));
-        let translate = cx
-            .new(|cx| TranslatePage::new(jobs.clone(), settings.clone(), window, cx));
-        let live = cx.new(|cx| LiveCaptionPage::new(settings.clone(), cx));
+        let asr = cx.new(|cx| AsrPage::new(cx));
+        let tts = cx.new(|cx| TtsPage::new(window, cx));
+        let translate = cx.new(|cx| TranslatePage::new(jobs.clone(), window, cx));
+        let live = cx.new(|cx| LiveCaptionPage::new(cx));
         let chat = cx.new(|cx| ChatPage::new(window, cx));
         let models = cx.new(|_| ModelsPage::new(settings.clone()));
+        let assets = cx.new(|_| AssetsPage::new());
         let settings_page = cx.new(|cx| SettingsPage::new(window, settings.clone(), cx));
 
         let mut tools = HashMap::new();
@@ -152,7 +153,7 @@ impl AppShell {
                 continue;
             }
             let page = cx
-                .new(|cx| ToolPage::new(app.as_ref(), jobs.clone(), settings.clone(), window, cx));
+                .new(|cx| ToolPage::new(app.as_ref(), jobs.clone(), window, cx));
             tools.insert(app.meta().id, page);
         }
 
@@ -170,6 +171,7 @@ impl AppShell {
             chat,
             tools,
             models,
+            assets,
             settings_page,
             hub_version: modelhub::version(),
             tick_count: 0,
@@ -182,7 +184,6 @@ impl AppShell {
         shell
             .settings_page
             .update(cx, |page, _| page.attach_shell(weak.clone()));
-        *SHELL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.entity().downgrade());
         // 托盘图标和全局快捷键。`--no-tray` 关掉它（调试脚本用，免得抢走用户自己那份程序的快捷键）
         if std::env::args().any(|a| a == "--no-tray") {
             tlog("tray: --no-tray，不启动托盘");
@@ -211,6 +212,10 @@ impl AppShell {
         if self.tick_count % 17 == 0 {
             modelhub::refresh();
             sync_external_config();
+        }
+        // 资产库停在前台时自己隔几秒重扫一遍，别的页面不用管
+        if self.route == Route::Assets {
+            self.assets.update(cx, |page, cx| page.tick(cx));
         }
         self.pump_tray(cx);
         let version = modelhub::version();
@@ -592,7 +597,8 @@ impl AppShell {
 
         let mut sidebar = sidebar.child(SidebarBlock::Group(
             SidebarGroup::new("管理")
-                .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx)),
+                .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx))
+                .child(self.nav_item("assets", "资产库", IconName::Inbox, Route::Assets, cx)),
         ));
         // 底部的品牌区：现在只放版本号。折叠后侧栏只有 48 像素宽，放不下，就不显示这一区
         if !collapsed {
@@ -624,6 +630,7 @@ impl AppShell {
                 None => div().p_6().child("这个应用还没有页面").into_any_element(),
             },
             Route::Models => self.models.clone().into_any_element(),
+            Route::Assets => self.assets.clone().into_any_element(),
         }
     }
 
@@ -633,16 +640,6 @@ impl AppShell {
         let _ = self.window.update(cx, |_, window, cx| {
             window.push_notification(Notification::error(message).id::<HotkeyNotice>(), cx);
         });
-    }
-}
-
-impl AppShell {
-    /// 根视图（主窗口还在时才有）。给主窗口之外的界面用：结果浮窗要靠它跳转页面。
-    pub(crate) fn global() -> Option<Entity<AppShell>> {
-        SHELL
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().and_then(WeakEntity::upgrade))
     }
 }
 
@@ -687,7 +684,7 @@ pub(crate) fn titlebar_clickable(child: impl IntoElement) -> Div {
         })
 }
 
-/// 把「问 AI」的接口配置和结果保存目录同步给应用层和工具箱：
+/// 把「问 AI」的接口配置同步给应用层（组合应用里的翻译要用）：
 /// 启动时调用一次，之后隔几秒对一次，设置页改了就能生效。
 fn sync_external_config() {
     let config = crate::settings::AgentConfig::load();
@@ -696,7 +693,6 @@ fn sync_external_config() {
         api_key: config.api_key,
         model: config.model,
     });
-    tools::set_output_dir(crate::settings::AppSettings::load().output_dir());
 }
 
 /// 标题栏和侧栏共用的底色：比内容区深一档，靠它和内容区分隔（这两处不画边框线）。
@@ -723,6 +719,7 @@ fn route_label(route: &Route) -> &'static str {
         Route::Home => "首页",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
         Route::Models => "模型管理",
+        Route::Assets => "资产库",
     }
 }
 
