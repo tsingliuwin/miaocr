@@ -17,13 +17,12 @@ use smol::Timer;
 use apps::{AppId, Category};
 use modelhub::{PackCategory, PackStatus};
 
-use crate::home::HomePage;
 use crate::icons::icon_for;
 use crate::logging::tlog;
 use crate::models_page::ModelsPage;
 use crate::ocr_worker::OcrJob;
 use crate::pages::asr::{AsrPage, ASR_APP_ID};
-use crate::pages::chat::{ChatPage, CHAT_PAGE_ID};
+use crate::pages::chat::ChatPage;
 use crate::pages::compose::live::{LiveCaptionPage, CAPTION_APP_ID};
 use crate::pages::compose::translate::{TranslatePage, TRANSLATE_APP_ID};
 use crate::pages::ocr::OcrPage;
@@ -52,18 +51,14 @@ pub const OCR_APP_ID: &str = "ocr";
 pub enum Route {
     Home,
     Tool(AppId),
-    /// 「问 AI」对话页。
-    Chat,
     Models,
-    Settings,
 }
 
 pub struct AppShell {
     pub(crate) settings: Entity<AppSettings>,
     route: Route,
     sidebar_collapsed: bool,
-    topmost: bool,
-    home: Entity<HomePage>,
+    pub(crate) topmost: bool,
     ocr: Entity<OcrPage>,
     asr: Entity<AsrPage>,
     tts: Entity<TtsPage>,
@@ -105,7 +100,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let sidebar_collapsed = settings.read(cx).sidebar_collapsed;
-        let home = cx.new(|cx| HomePage::new(settings.clone(), cx));
         let ocr = cx.new(|cx| OcrPage::new(jobs.clone(), settings.clone(), cx));
         let asr = cx.new(|cx| AsrPage::new(settings.clone(), cx));
         let tts = cx.new(|cx| TtsPage::new(window, settings.clone(), cx));
@@ -132,7 +126,6 @@ impl AppShell {
             route: Route::Home,
             sidebar_collapsed,
             topmost: false,
-            home,
             ocr,
             asr,
             tts,
@@ -150,9 +143,11 @@ impl AppShell {
             notice: None,
         };
         let weak = cx.entity().downgrade();
-        shell.home.update(cx, |home, _| home.attach_shell(weak.clone()));
         shell.ocr.update(cx, |page, _| page.attach_shell(weak.clone()));
-        shell.chat.update(cx, |page, _| page.attach_shell(weak));
+        shell.chat.update(cx, |page, _| page.attach_shell(weak.clone()));
+        shell
+            .settings_page
+            .update(cx, |page, _| page.attach_shell(weak.clone()));
         *SHELL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.entity().downgrade());
         // 托盘图标和全局快捷键。`--no-tray` 关掉它（调试脚本用，免得抢走用户自己那份程序的快捷键）
         if std::env::args().any(|a| a == "--no-tray") {
@@ -195,7 +190,6 @@ impl AppShell {
         // 模型中心有变化（下载进度、安装完成）。子页面各有自己的缓存视图，
         // 父视图重绘不会带着它们重绘，所以要逐个通知。
         self.hub_version = version;
-        self.home.update(cx, |_, cx| cx.notify());
         self.ocr.update(cx, |_, cx| cx.notify());
         self.asr.update(cx, |_, cx| cx.notify());
         self.tts.update(cx, |_, cx| cx.notify());
@@ -283,28 +277,15 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn open_image(
-        &mut self,
-        image: image::DynamicImage,
-        label: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.ocr
-            .update(cx, |page, cx| page.add_image(image, label, cx));
-        self.navigate(Route::Tool(OCR_APP_ID), cx);
+    /// 打开设置弹窗（先显示第一页）。设置不占侧栏的位置，也不占用页面。
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        SettingsPage::open(&self.settings_page, window, cx);
     }
 
-    /// 去「问 AI」对话页；`text` 是要附上的识别文字（没有就只是跳过去）。
+    /// 去首页（对话页）；`text` 是要附上的识别文字（没有就只是跳过去）。
     pub(crate) fn ask_ai(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         self.chat.update(cx, |page, cx| page.set_context(text, cx));
-        self.navigate(Route::Chat, cx);
-    }
-
-    /// 跳到文字识别页并开始截图选区。
-    pub(crate) fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate(Route::Tool(OCR_APP_ID), cx);
-        self.ocr
-            .update(cx, |page, cx| page.start_select(window, cx));
+        self.navigate(Route::Home, cx);
     }
 
     /// 托盘和快捷键那边的动作；快捷键设置变了就重新注册。
@@ -403,11 +384,14 @@ impl AppShell {
         cx.notify();
     }
 
-    fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_topmost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let want = !self.topmost;
         if win_top::apply_topmost(window, want) {
             self.topmost = want;
         }
+        // 设置弹窗里的置顶开关跟着变
+        self.settings_page
+            .update(cx, |page, _| page.set_topmost(self.topmost));
         cx.notify();
     }
 
@@ -468,6 +452,19 @@ impl AppShell {
                 .items_center()
                 .gap_1()
                 .child(
+                    Button::new("titlebar-settings")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Settings)
+                        .tooltip("设置")
+                        .on_click({
+                            let e = entity.clone();
+                            move |_ev, window, cx| {
+                                e.update(cx, |s, cx| s.open_settings(window, cx))
+                            }
+                        }),
+                )
+                .child(
                     Button::new("titlebar-theme")
                         .ghost()
                         .compact()
@@ -506,9 +503,7 @@ impl AppShell {
             Route::Tool(id) => apps::get(id)
                 .map(|a| a.meta().name.to_string())
                 .unwrap_or_default(),
-            Route::Chat => "问 AI".to_string(),
             Route::Models => "模型下载与管理".to_string(),
-            Route::Settings => "偏好设置".to_string(),
         }
     }
 
@@ -538,6 +533,7 @@ impl AppShell {
             .collapsible(true)
             .collapsed(collapsed)
             .w(px(224.))
+            // 首页就是对话页：启动后直接跟模型聊，让它去调用各个工具
             .child(SidebarGroup::new("").child(self.nav_item(
                 "home",
                 "首页",
@@ -566,24 +562,13 @@ impl AppShell {
 
         sidebar
             .child(
-                SidebarGroup::new("智能助手").child(self.nav_item(
-                    CHAT_PAGE_ID,
-                    "问 AI",
-                    IconName::Sparkles,
-                    Route::Chat,
-                    cx,
-                )),
-            )
-            .child(
-            SidebarGroup::new("管理")
-                .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx))
-                .child(self.nav_item("settings", "设置", IconName::Settings, Route::Settings, cx)),
+                SidebarGroup::new("管理")
+                .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx)),
         )
     }
 
     fn render_route(&self) -> AnyElement {
         match &self.route {
-            Route::Home => self.home.clone().into_any_element(),
             Route::Tool(id) if *id == OCR_APP_ID => self.ocr.clone().into_any_element(),
             Route::Tool(id) if *id == ASR_APP_ID => self.asr.clone().into_any_element(),
             Route::Tool(id) if *id == TTS_APP_ID => self.tts.clone().into_any_element(),
@@ -591,13 +576,12 @@ impl AppShell {
                 self.translate.clone().into_any_element()
             }
             Route::Tool(id) if *id == CAPTION_APP_ID => self.live.clone().into_any_element(),
-            Route::Chat => self.chat.clone().into_any_element(),
+            Route::Home => self.chat.clone().into_any_element(),
             Route::Tool(id) => match self.tools.get(*id) {
                 Some(page) => page.clone().into_any_element(),
                 None => div().p_6().child("这个应用还没有页面").into_any_element(),
             },
             Route::Models => self.models.clone().into_any_element(),
-            Route::Settings => self.settings_page.clone().into_any_element(),
         }
     }
 
@@ -766,9 +750,7 @@ fn route_label(route: &Route) -> &'static str {
     match route {
         Route::Home => "首页",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
-        Route::Chat => "问 AI",
         Route::Models => "模型管理",
-        Route::Settings => "设置",
     }
 }
 

@@ -100,7 +100,12 @@ if (-not $Check) {
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($directMl) {
                 $dest = Join-Path $root "target\debug\DirectML.dll"
-                Copy-Item $directMl.FullName $dest -Force
+                # 已经是同一份就不重复拷贝：正在运行的实例会锁住这个 DLL，覆盖会失败，
+                # 失败后面对 exe 的完整性标签也来不及提
+                $destItem = Get-Item $dest -ErrorAction SilentlyContinue
+                $same = $destItem -and $destItem.Length -eq $directMl.Length -and
+                    $destItem.LastWriteTimeUtc -eq $directMl.LastWriteTimeUtc
+                if (-not $same) { Copy-Item $directMl.FullName $dest -Force }
                 icacls $dest /setintegritylevel medium | Out-Null
             }
         }

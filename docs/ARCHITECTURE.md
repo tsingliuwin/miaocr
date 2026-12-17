@@ -32,7 +32,7 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 │   └── src/translate.rs    截图翻译朗读（OCR → 大模型翻译 → 语音合成，三步各是一个函数）
 │       src/idphoto.rs      证件照（抠图 → 按人像位置裁切 → 换底色 → 排到相纸）
 │       src/caption.rs      实时字幕（只登记元信息和字幕导出；它要持续听麦克风，工作在界面页里做）
-├── crates/vision          眼睛：8 引擎 OCR + 检测 + 安装 + 屏幕截图 + 视觉模型（对 UI 框架零依赖）
+├── crates/vision          眼睛：7 引擎 OCR + 检测 + 安装 + 屏幕截图 + 视觉模型（对 UI 框架零依赖）
 │   ├── src/{lib,preprocess,tesseract,json_engine,engines,native,region,detect,install}.rs
 │   └── src/models/        跑在 ort 上的视觉模型：matting 去背景、superres 超分、tagging 打标、
 │                          clip 图片分类、formula 公式识别、table 表格识别
@@ -51,9 +51,10 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 │   ├── main.rs            启动：日志钩子、运行时初始化、开窗、启动参数
 │   ├── app.rs             根视图 AppShell：标题栏 + 侧栏 + 路由 + 状态条
 │   ├── pages/{ocr,asr,tts,tool}.rs  文字识别 / 语音识别 / 语音合成专页，其余应用共用通用工作台
-│   ├── pages/chat.rs      「问 AI」对话页；pages/compose/{translate,live}.rs  截图翻译朗读 / 实时字幕
+│   ├── pages/chat.rs      首页：「问 AI」对话页；pages/compose/{translate,live}.rs  截图翻译朗读 / 实时字幕
 │   ├── agent_bridge.rs    问 AI 的界面桥：系统提示词快照、一轮对话的执行与事件（TurnObserver）
-│   ├── {home,models_page,settings_page}.rs  首页 / 模型管理 / 设置
+│   ├── models_page.rs    模型管理
+│   ├── settings_page.rs  设置弹窗（标题栏的设置图标打开；Dialog + 组件的 Settings）
 │   ├── {worker,ocr_worker}.rs  通用后台执行 / 常驻 OCR 线程
 │   ├── {capture,region_picker,overlay}.rs  框选与截屏
 │   ├── {tray,popup}.rs    托盘图标 + 全局快捷键（独立线程）、截图识别结果浮窗（独立窗口）
@@ -227,15 +228,16 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 | 状态标签 | `Tag`（success / warning / info / danger / secondary） |
 | 进度 | `Progress` |
 | 空状态 | `Empty` + `EmptyHeader/Media/Title/Description` |
+| 设置弹窗 | `WindowExt::open_dialog(cx, \|dialog, window, cx\| dialog.title(..).w(..).child(..))` + `setting::{Settings, SettingPage, SettingGroup, SettingItem, SettingField}`（左侧可搜索的导航 + 右侧分组设置项）。弹窗挂在窗口的组件根节点上，不能在 `open_window` 的构建闭包里开；`Settings` 的根节点是 `size_full()`，外层要给定高度。坑见 `AGENTS.md` |
 | 长文本滚动 | `ScrollableElement::overflow_y_scrollbar()` |
 | 配色 | `ActiveTheme::theme().*`（字段是 `background` / `foreground` / `muted_foreground` / `border` / `primary` / `accent` / `success` / `warning` / `danger` / `group_box`…），不硬编码 rgb |
 
 ## 3. 数据流
 
-### 工作台（首页 → 应用页）
+### 工作台（对话首页 → 应用页）
 
 ```
-投放文件 / 粘贴 / 截图（首页或应用页）
+投放文件 / 粘贴 / 截图（应用页；拖到首页的对话页上也会转交给对应的应用页）
   → 后台解码（workbench::decode_images，读 EXIF 方向）
   → 页面 receive_images：每张图入队（ItemProgress::Queued）
   → pump：一次只跑一张 → worker::start(app, item, input, params)
@@ -355,7 +357,7 @@ tray.rs：独立线程里一个看不见的窗口，Shell_NotifyIconW 放图标�
 - 结果浮窗（`popup.rs`）是独立的 `WindowKind::PopUp` 窗口：贴着选区放（下面放不下放上面），同一时间只留一个；
   复制、问 AI（叫回主窗口并带上文字）、Esc 关闭。选区坐标是物理像素，窗口位置要逻辑像素，
   中间按 `platform::monitor_of` 查到的显示器缩放换算。
-- 快捷键在设置页下拉里选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
+- 快捷键在设置弹窗的「快捷键」页下拉里选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
   被别的程序占用时状态条右侧会提示。
 
 关键点：
@@ -400,7 +402,7 @@ cargo run -p miaocr-ui
 #                 superres、tagging、classify、formula、table、asr、tts），配合截图逐页检查
 #   --open <文件> 启动后把文件交给能处理它的页面（图片 → 文字识别，音频 → 语音识别，.txt / .md → 语音合成；可重复）
 #   --probe       启动 1 秒后进入选区，结束即退出，用来单独验证选区覆盖层
-#   --page chat   打开「问 AI」；--page 的应用 id 还可以是 snap-translate、idphoto、live-caption
+#   --page chat   同样打开首页（「问 AI」对话页）；--page 的应用 id 还可以是 snap-translate、idphoto、live-caption
 #   --no-focus    窗口照常打开但不抢前台焦点（后台启动、脚本验证时用）
 #   --no-tray     不启动托盘和全局快捷键（调试脚本用，免得抢走用户自己那份程序的快捷键）
 #   --popup <文字>  启动后弹一个显示这段文字的结果浮窗（验证浮窗用）
@@ -522,8 +524,8 @@ GPU 模式下加载或推理失败会直接报错，并提示「去掉环境变�
 | `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）已接线但没进界面：GT 730 上真实模型跑不了，只留 `MIAOCR_DEVICE=gpu` 实验开关（见 §6「推理设备」） |
 | 打包与发版（`package.ps1`、`release.yml`） | ✅ 本地 `package.ps1` 全量跑通（约 16 分钟）：release 构建 + 音频引擎 + 两个 zip；打包目录里的程序启动后能找到 `audio-engine\` 里的引擎。GitHub Actions 的工作流改了，还没在远端跑过 |
 | `apps`：注册表、`AppMeta` / `ParamSchema` / `Input` / `Output` | ✅ 12 个应用：文字识别、图片去背景、图像超分、图片打标、图片分类、公式识别、表格识别、语音识别、语音合成、截图翻译朗读、证件照、实时字幕 |
-| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置、状态条 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
-| vision（8 引擎 + 检测 + 安装；PP-OCRv6 small，v5 自动回落）| ✅ 模型下载已改走 modelhub；新增 `ocr_line`（只识别不检测） |
+| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置弹窗、状态条 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
+| vision（7 引擎 + 检测 + 安装；PP-OCRv6 small，v5 自动回落）| ✅ 模型下载已改走 modelhub；新增 `ocr_line`（只识别不检测） |
 | 视觉模型 `vision/src/models` | ✅ 去背景（IS-Net、U²-Netp）、超分（Real-ESRGAN ×4）、打标（WD14 v3）、图片分类（中文 CLIP）、公式识别（TexTeller）、表格识别（SLANet-plus + PP-OCR），均在真实模型与界面上验证 |
 | 图片描述 | ⏸ 首版不纳入：能在 CPU 上流畅运行的小模型（ViT-GPT2、BLIP 等）只输出英文描述，效果一般；图片理解留到接入多模态大模型的「问 AI」 |
 | agent（提示词组装 + 循环 + 工具调用 + 真实参数 schema）| ✅ `run_turn_observed` 让界面能看到每次工具调用并随时停止 |
@@ -538,4 +540,3 @@ GPU 模式下加载或推理失败会直接报错，并提示「去掉环境变�
 | 托盘、全局快捷键、截图识别结果浮窗 | ✅ 图标、注册、点关闭后窗口隐藏（屏幕和任务栏上都不留，程序继续运行）、重新显示、退出、固定区域的截图识别都验证过；托盘菜单的点击和真实快捷键触发需要真人操作，没有自动验证；从托盘恢复后关闭按钮显示正常、也不会先闪一帧旧画面都验证过（让关闭按钮停在悬停状态下藏窗口，再走和托盘左键相同的「显示 + 激活」路径恢复，连拍屏幕上实际画面逐帧核对，并拿旧构建对照） |
 | 调试日志 | ✅ 默认不记（连 `run.log` 都不创建）；`--log` / `MIAOCR_LOG=1` / 设置页开关打开后才写，心跳也只在这时跑；五种组合都用空数据目录实测过 |
 | macOS / Linux 选区 | ⏳ 仍用全屏截图覆盖窗口 |
-| 百度云端 OCR 真机调用 | ⏳ 需消耗额度，仅验证参数透传 |

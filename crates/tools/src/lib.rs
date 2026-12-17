@@ -50,7 +50,6 @@ fn parse_backend(name: Option<&str>) -> BackendType {
         Some("oar") | Some("oarocr") | Some("onnx") => BackendType::OarOcr,
         Some("paddle") => BackendType::PaddleOcr,
         Some("rapid") => BackendType::RapidOcr,
-        Some("baidu") => BackendType::BaiduAiStudio,
         Some("mac") => BackendType::MacNative,
         Some(_) => native_backend(),
     }
@@ -64,7 +63,7 @@ impl Tool for OcrReadTool {
         "ocr_read"
     }
     fn description(&self) -> &str {
-        "Read text in a screen region via OCR. Args (all optional): x, y, w, h (int, defaults to top-left 800x500), backend (string: windows_native|tesseract|ocr_rs|oar|paddle|rapid|baidu|mac; omit to use the app's current engine)."
+        "Read text in a screen region via OCR. Args (all optional): x, y, w, h (int, defaults to top-left 800x500), backend (string: windows_native|tesseract|ocr_rs|oar|paddle|rapid|mac; omit to use the app's current engine)."
     }
     fn parameters(&self) -> Value {
         serde_json::json!({
@@ -76,7 +75,7 @@ impl Tool for OcrReadTool {
                 "h": { "type": "integer", "minimum": 1, "description": "Region height in pixels." },
                 "backend": {
                     "type": "string",
-                    "enum": ["windows_native", "tesseract", "ocr_rs", "oar", "paddle", "rapid", "baidu", "mac"],
+                    "enum": ["windows_native", "tesseract", "ocr_rs", "oar", "paddle", "rapid", "mac"],
                     "description": "OCR engine to use. Omit to use the app's current engine."
                 }
             },
@@ -89,7 +88,7 @@ impl Tool for OcrReadTool {
         let w = args["w"].as_i64().unwrap_or(800) as u32;
         let h = args["h"].as_i64().unwrap_or(500) as u32;
         let backend = parse_backend(args["backend"].as_str());
-        vision::ocr_region(x, y, w, h, backend, "", "", false, false, false)
+        vision::ocr_region(x, y, w, h, backend)
             .map_err(|e| e.to_string())
     }
 }

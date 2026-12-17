@@ -20,13 +20,9 @@ pub use preprocess::{binarize_bgra, save_temp_png};
 pub use tesseract::{get_tesseract_path, ocr_tesseract};
 pub use json_engine::JsonOcrEngine;
 pub use engines::{ocr_oar_ocr, ocr_ocr_rs, ocr_paddle, ocr_rapid};
-pub use native::ocr_baidu_aistudio;
 #[cfg(target_os = "macos")]
 pub use native::ocr_mac_native;
-pub use region::{
-    best_local_backend, capture_region, ocr_bgra, ocr_image, ocr_image_with, ocr_region,
-    BaiduOptions,
-};
+pub use region::{best_local_backend, capture_region, ocr_bgra, ocr_image, ocr_region};
 pub use detect::{
     detect_oar_ocr, detect_ocr_rs, detect_paddle, detect_rapid, detect_tesseract,
     download_file_with_mirrors, ensure_chi_sim,
@@ -46,7 +42,6 @@ pub enum BackendType {
     Tesseract,
     PaddleOcr,
     RapidOcr,
-    BaiduAiStudio,
     OcrRs,
     OarOcr,
 }
@@ -59,7 +54,6 @@ impl BackendType {
             BackendType::Tesseract => "Tesseract",
             BackendType::PaddleOcr => "PaddleOCR-json",
             BackendType::RapidOcr => "RapidOCR-json",
-            BackendType::BaiduAiStudio => "百度 AI Studio",
             BackendType::OcrRs => "PP-OCRv5 (MNN)",
             BackendType::OarOcr => "PP-OCRv6 (ONNX)",
         }
@@ -72,7 +66,6 @@ impl BackendType {
             BackendType::Tesseract => "Tesseract",
             BackendType::PaddleOcr => "PaddleOCR",
             BackendType::RapidOcr => "RapidOCR",
-            BackendType::BaiduAiStudio => "BaiduAiStudio",
             BackendType::OcrRs => "OcrRs",
             BackendType::OarOcr => "OarOcr",
         }

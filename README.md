@@ -18,7 +18,7 @@
 
 - **动态屏幕选区**：点击「选区」后截图覆盖层接管全屏（Snipaste 风格）：未选中区域压暗、选区内保持原亮度实时跟随拖拽；十字线、8 倍放大镜（坐标 + 取色）、实时尺寸徽标、四角手柄；纯 GDI 脏区重绘无闪烁，支持任意显示器与跨屏；右键 / Esc 取消；单击或选区过小会原地重置。
 - **自适应轮询**：选区生效后常驻识别；间隔跟随内容活动——变化时贴回下限快速跟进（120ms+OCR 耗时），不变时逐轮放宽 1.5 倍直到 1260ms，可随时暂停 / 继续。
-- **八大 OCR 引擎**：Windows 原生、macOS 原生、PP-OCRv5 (MNN 内置)、PP-OCRv6 (ONNX 内置，单模型 50 语言)、PaddleOCR-json、RapidOCR-json、Tesseract、百度 AI Studio（云端）。本地引擎支持界面内一键下载安装，下载走多镜像轮询。
+- **七大 OCR 引擎**：Windows 原生、macOS 原生、PP-OCRv5 (MNN 内置)、PP-OCRv6 (ONNX 内置，单模型 50 语言)、PaddleOCR-json、RapidOCR-json、Tesseract。全部在本机运行；本地引擎支持界面内一键下载安装，下载走多镜像轮询。
 - **智能预处理**：小区域（<500×400）自动 2x Catmull-Rom 放大；原生 / Tesseract 引擎自动应用大津法二值化与智能反色，适配深色浅色背景。
 - **快捷捕获**：托盘常驻，全局快捷键（默认 `Ctrl+Shift+Q`，可改）随时截屏识别，结果浮窗贴着选区弹出，可以复制，也可以直接「问 AI」；关闭窗口只是缩到托盘。
 
@@ -27,11 +27,12 @@
 - **视觉**：图片去背景（IS-Net、U²-Netp）、图像超分（Real-ESRGAN ×4）、图片打标（WD14）、图片分类（中文 CLIP）、公式识别（TexTeller，输出 LaTeX）、表格识别（SLANet-plus + PP-OCR，输出制表符分隔的文本）。
 - **音频**：语音识别（SenseVoice-small，中英日韩粤自动识别，带时间戳，可导出 TXT / SRT）、语音合成（Kokoro v1.1，中英日音色，可调语速，保存 WAV）、实时字幕（流式 Zipformer，中英文）。
 - **组合应用**：截图翻译朗读（识别 → 大模型翻译 → 朗读）、证件照（人像抠图、换底色、一寸 / 二寸排版）。
-- 除云端引擎和百度 OCR 外都不联网；模型文件在「模型管理」里一键下载（多镜像、断点续传、SHA-256 校验）。
+- 识别不联网，全在本机完成；模型文件在「模型管理」里一键下载（多镜像、断点续传、SHA-256 校验）。
 
 ### 问 AI
 
-- 对话页接 OpenAI 兼容接口（DeepSeek 等）。工具箱里的每个应用都会自动登记成工具，模型可以直接「识别这张图」「把这段话合成语音」，界面实时显示每次工具调用，随时可以停。
+- 启动后打开的首页就是这一页：直接对话，模型会去调用工具箱里的各个本地模型。每个应用都会自动登记成工具，模型可以直接「识别这张图」「把这段话合成语音」，界面实时显示每次工具调用，随时可以停。
+- 对话页接 OpenAI 兼容接口（DeepSeek 等）。把文件拖到首页上，会交给对应的工具页处理。
 - 不配大模型接口也能用所有本地工具；想看对话界面可以把接口地址填成 `mock://` 走模拟接口。
 
 ---
@@ -42,7 +43,7 @@
 miaocr/
 ├── crates/ui            界面：侧栏工作台（gpui-kit 0.13），唯一可执行入口，产物 miaocr.exe
 ├── crates/apps          应用注册表：每个本地模型能力是一个 App，侧栏 / 工具页 / 参数表单 / Agent 工具 schema 都由它生成
-├── crates/vision        「眼睛」：8 引擎 OCR + 跑在 ONNX Runtime 上的视觉模型
+├── crates/vision        「眼睛」：7 引擎 OCR + 跑在 ONNX Runtime 上的视觉模型
 ├── crates/audio         「耳朵和嘴」：音频引擎客户端、解码 / 重采样、录音 / 播放
 ├── crates/audio-engine  音频引擎子进程（sherpa-onnx；不在 workspace 里，单独构建）
 ├── crates/infer         ONNX Runtime 初始化、会话缓存
@@ -89,14 +90,14 @@ cargo test -p agent -p tools -p miaocr-ui -p modelhub -p infer -p apps -p vision
 > 开关见[架构说明](docs/ARCHITECTURE.md)「构建与运行」。
 
 调试启动参数：`--page <home|models|settings|chat|应用 id>`（直接打开某一页）、`--open <文件>`（启动后交给能处理它的页面）、
-`--probe`（启动 1 秒后进入选区）、`--settings`（直接以设置页启动）。不联网调试：`MIAOCR_LLM_MOCK=1` 让「问 AI」走模拟接口。
+`--probe`（启动 1 秒后进入选区）、`--settings`（启动后直接打开设置弹窗）。不联网调试：`MIAOCR_LLM_MOCK=1` 让「问 AI」走模拟接口。
 
 ### 配置
 
-- 大模型接口 / API Key：`~/.miaocr/agent_config.json`，或在设置页「问 AI」里直接填。
-- 引擎、线程数、全局快捷键、百度 Token：`~/.miaocr/settings.json`，同样可在设置页编辑。
+- 大模型接口 / API Key：`~/.miaocr/agent_config.json`，或在设置弹窗的「模型」页里直接填。
+- 引擎、线程数、全局快捷键：`~/.miaocr/settings.json`，线程数和快捷键也可以在设置弹窗里改。
 - 模型文件：`~/.miaocr/models/`。
-- 日志：默认不记。排查问题时在设置页「关于」里打开「记录调试日志」（或用 `--log` 启动），写到 `~/.miaocr/run.log`；崩溃信息始终写到 `~/.miaocr/panic.log`。
+- 日志：默认不记。排查问题时在设置弹窗「关于」里打开「记录调试日志」（或用 `--log` 启动），写到 `~/.miaocr/run.log`；崩溃信息始终写到 `~/.miaocr/panic.log`。
 
 ### 打包与发版
 

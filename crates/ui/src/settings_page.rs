@@ -1,32 +1,44 @@
-//! 设置页：通用、文字识别（云端）、问 AI、关于。
+//! 设置：标题栏的设置图标打开的圆角弹窗。弹窗用 gpui-component 的 `Dialog`，里面是组件自带的
+//! `Settings`：左侧是可以搜索的导航（只有页面，不折叠出分组的子项），右侧是分组后的设置项。改动即时保存到 `~/.miaocr/settings.json`
+//!（模型接口存在 `agent_config.json`）。页面是 通用 / 快捷键 / 模型 / 关于；项目主打本地模型，
+//! 百度 AI Studio 那套云端 OCR 配置不在设置里（字段还留在 `settings.json` 里，供那个引擎继续用）。
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::group_box::GroupBox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::setting::{
+    RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    SettingsState,
+};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
+use gpui_kit::component::{AxisExt as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 
-use crate::app::{h_flex, v_flex};
+use crate::app::{h_flex, AppShell};
 use crate::logging::tlog;
 use crate::settings::{AgentConfig, AppSettings, ThemeSetting};
 use crate::tray;
-use crate::workbench::{page_header, threads_stepper};
+use crate::workbench::threads_stepper;
+
+/// 弹窗里内容区的高度。弹窗的高度由内容决定，要给它一个确定的高度，里面的页面才能滚动。
+const CONTENT_HEIGHT: Pixels = px(540.);
+/// 弹窗宽度。
+const DIALOG_WIDTH: Pixels = px(860.);
 
 pub struct SettingsPage {
     settings: Entity<AppSettings>,
     agent: AgentConfig,
-    input_baidu_token: Entity<InputState>,
-    input_baidu_model: Entity<InputState>,
+    /// 左侧导航选中的页面和搜索词。
+    state: Entity<SettingsState>,
+    shell: Option<WeakEntity<AppShell>>,
+    /// 主窗口现在是不是置顶。开关显示用；真正的状态在 `AppShell` 里。
+    topmost: bool,
     input_api_key: Entity<InputState>,
     input_agent_model: Entity<InputState>,
     input_base_url: Entity<InputState>,
     input_output_dir: Entity<InputState>,
-    hint: String,
 }
 
 impl SettingsPage {
@@ -37,17 +49,6 @@ impl SettingsPage {
     ) -> Self {
         let agent = AgentConfig::load();
         let s = settings.read(cx).clone();
-        let input_baidu_token = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("百度 AI Studio Token")
-                .default_value(s.baidu_token.clone())
-        });
-        let input_baidu_model = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("PaddleOCR-VL-1.6")
-                .default_value(s.baidu_model.clone())
-        });
         let input_api_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -71,34 +72,439 @@ impl SettingsPage {
                 .unwrap_or_else(|| s.output_dir().display().to_string());
             InputState::new(window, cx).default_value(shown)
         });
+        // 输入框一改就保存，设置里不用再放「保存」按钮
+        for input in [&input_api_key, &input_agent_model, &input_base_url] {
+            cx.subscribe(input, |this, _state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.save_agent(cx);
+                }
+            })
+            .detach();
+        }
         Self {
             settings,
             agent,
-            input_baidu_token,
-            input_baidu_model,
+            state: cx.new(|cx| SettingsState::new(window, cx)),
+            shell: None,
+            topmost: false,
             input_api_key,
             input_agent_model,
             input_base_url,
             input_output_dir,
-            hint: String::new(),
         }
     }
 
-    /// 把输入框里的百度配置写回设置文件。
-    fn save_ocr(&mut self, cx: &mut Context<Self>) {
-        let baidu_token = self.input_baidu_token.read(cx).value().to_string();
-        let baidu_model = self.input_baidu_model.read(cx).value().trim().to_string();
-        self.settings.update(cx, |s, _| {
-            s.baidu_token = baidu_token;
-            s.baidu_model = if baidu_model.is_empty() {
-                "PaddleOCR-VL-1.6".to_string()
-            } else {
-                baidu_model
-            };
-            s.save();
+    /// 记下主窗口的引用：窗口置顶的状态在它那里。这里只存句柄，不去读它——
+    /// 这个方法是在主窗口实体的构造过程中调用的，那时候读它会 panic。
+    pub(crate) fn attach_shell(&mut self, shell: WeakEntity<AppShell>) {
+        self.shell = Some(shell);
+    }
+
+    /// 主窗口的置顶状态变了（标题栏的置顶按钮、或者弹窗里的开关），弹窗里的开关跟着变。
+    pub(crate) fn set_topmost(&mut self, topmost: bool) {
+        self.topmost = topmost;
+    }
+
+    /// 打开设置弹窗，先显示第一页。已经开着时就只翻回第一页。
+    pub(crate) fn open(entity: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        entity.update(cx, |page, cx| page.select(cx));
+        // 弹窗已经开着时只翻页，不再往上叠一层
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let page = entity.clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let content = page.update(cx, |page, cx| page.element(cx));
+            dialog.title("设置").w(DIALOG_WIDTH).child(content)
         });
-        self.hint = "已保存".to_string();
-        cx.notify();
+    }
+
+    fn select(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.set_selected_index(
+                SelectIndex {
+                    page_ix: 0,
+                    group_ix: None,
+                },
+                cx,
+            )
+        });
+    }
+
+    /// 弹窗里的内容：左侧导航和右侧的当前页。
+    fn element(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .h(CONTENT_HEIGHT)
+            .child(
+                Settings::new("app-settings")
+                    .state(&self.state)
+                    .pages([
+                        self.general_page(cx),
+                        self.hotkey_page(cx),
+                        self.model_page(cx),
+                        self.about_page(cx),
+                    ]),
+            )
+            .into_any_element()
+    }
+
+    // ── 各个页面 ────────────────────────────────────────────────────────────
+
+    fn general_page(&self, cx: &mut Context<Self>) -> SettingPage {
+        let entity = cx.entity();
+        let settings = self.settings.clone();
+
+        // 换主题要带着窗口刷新，所以用自己的下拉按钮
+        let theme_item = SettingItem::render({
+            let entity = entity.clone();
+            let settings = settings.clone();
+            move |_options, _window, cx| {
+                let current = settings.read(cx).theme();
+                let entity = entity.clone();
+                Button::new("settings-theme")
+                    .outline()
+                    .compact()
+                    .label(format!("{}  ▾", current.label()))
+                    .dropdown_menu(move |menu, _window, _cx| {
+                        let mut menu = menu;
+                        for option in [
+                            ThemeSetting::System,
+                            ThemeSetting::Light,
+                            ThemeSetting::Dark,
+                        ] {
+                            let entity = entity.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(option.label())
+                                    .checked(option == current)
+                                    .on_click(move |_ev, window, cx| {
+                                        entity.update(cx, |this: &mut SettingsPage, cx| {
+                                            this.set_theme(option, window, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            }
+        })
+        .id("settings-theme-item");
+
+        // 置顶要动真实的窗口，所以用自己的开关；状态和标题栏的图钉是同一个
+        let topmost_item = SettingItem::new(
+            "窗口置顶",
+            SettingField::render({
+                let topmost = self.topmost;
+                let shell = self.shell.clone();
+                move |_options, _window, _cx| {
+                    Switch::new("settings-topmost")
+                        .checked(topmost)
+                        .on_click({
+                            let shell = shell.clone();
+                            move |_checked, window, cx| {
+                                if let Some(shell) = shell.as_ref().and_then(WeakEntity::upgrade) {
+                                    shell.update(cx, |shell, cx| shell.toggle_topmost(window, cx));
+                                }
+                            }
+                        })
+                }
+            }),
+        )
+        .description("总在其它窗口前面，和标题栏的图钉是同一个开关");
+
+        let close_to_tray_item = SettingItem::new(
+            "关闭窗口时缩到托盘",
+            SettingField::switch(
+                {
+                    let settings = settings.clone();
+                    move |cx| settings.read(cx).close_to_tray
+                },
+                {
+                    let settings = settings.clone();
+                    move |value, cx| {
+                        settings.update(cx, |s, _| {
+                            s.close_to_tray = value;
+                            s.save();
+                        });
+                        cx.refresh_windows();
+                    }
+                },
+            ),
+        )
+        .description("程序继续运行，右键托盘图标可以退出");
+
+        let threads_item = SettingItem::render({
+            let settings = settings.clone();
+            move |_options, _window, cx| threads_stepper(&settings, "settings", cx)
+        })
+        .id("settings-threads-item");
+
+        let output_dir_item = SettingItem::render({
+            let input = self.input_output_dir.clone();
+            let entity = entity.clone();
+            move |_options, _window, _cx| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&input).disabled(true)))
+                    .child(
+                        Button::new("settings-pick-dir")
+                            .outline()
+                            .compact()
+                            .icon(IconName::FolderOpen)
+                            .label("更改")
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_ev, window, cx| {
+                                    entity.update(cx, |this, cx| this.pick_output_dir(window, cx))
+                                }
+                            }),
+                    )
+            }
+        })
+        .id("settings-output-dir-item");
+
+        SettingPage::new("通用")
+            .icon(Icon::new(IconName::Settings))
+            .group(SettingGroup::new().item(Self::heading("外观")).item(theme_item))
+            .group(
+                SettingGroup::new()
+                    .item(Self::heading("窗口"))
+                    .item(topmost_item)
+                    .item(close_to_tray_item),
+            )
+            .group(
+                SettingGroup::new()
+                    .item(Self::heading("推理与输出"))
+                    .item(threads_item)
+                    .item(output_dir_item),
+            )
+    }
+
+    /// 截图识别的全局快捷键：下拉里选预设。托盘没起来时说明一句。
+    fn hotkey_page(&self, _cx: &mut Context<Self>) -> SettingPage {
+        let settings = self.settings.clone();
+        let options = tray::HOTKEY_OPTIONS
+            .iter()
+            .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
+            .collect::<Vec<_>>();
+        let hotkey_item = SettingItem::new(
+            "截图识别快捷键",
+            SettingField::dropdown(
+                options,
+                {
+                    let settings = settings.clone();
+                    move |cx| SharedString::from(settings.read(cx).hotkey.clone())
+                },
+                {
+                    let settings = settings.clone();
+                    move |value: SharedString, cx| {
+                        settings.update(cx, |s, _| {
+                            s.hotkey = value.to_string();
+                            s.save();
+                        });
+                        cx.refresh_windows();
+                    }
+                },
+            ),
+        )
+        .disabled(!tray::running())
+        .description(if tray::running() {
+            "在任何程序里按下都会框选屏幕，识别结果贴着选区弹出来"
+        } else {
+            "托盘没有启动（--no-tray，或这个平台暂不支持），快捷键不生效"
+        });
+        SettingPage::new("快捷键")
+            .icon(Icon::new(IconName::ScanText))
+            .group(SettingGroup::new().item(Self::heading("截图识别")).item(hotkey_item))
+    }
+
+    fn model_page(&self, _cx: &mut Context<Self>) -> SettingPage {
+        SettingPage::new("模型")
+            .icon(Icon::new(IconName::Sparkles))
+            .description("OpenAI 兼容接口，DeepSeek 等都可以；改动立即保存")
+            .group(
+                SettingGroup::new()
+                    .item(Self::heading("接口"))
+                    .item(Self::input_item("接口地址", &self.input_base_url))
+                    .item(Self::input_item("API Key", &self.input_api_key))
+                    .item(Self::input_item("模型", &self.input_agent_model)),
+            )
+    }
+
+    fn about_page(&self, cx: &mut Context<Self>) -> SettingPage {
+        let entity = cx.entity();
+        let version = env!("CARGO_PKG_VERSION");
+        let data_dir = crate::settings::data_dir();
+        // 复选框显示的是实际生效的状态（启动参数、环境变量也能打开日志），不是设置文件里的值
+        // log_file_path() 会顺手把日志文件建出来，关着的时候别碰磁盘
+        let log_path = if crate::logging::enabled() {
+            crate::logging::log_file_path()
+        } else {
+            data_dir.join("run.log")
+        };
+
+        let version_item = SettingItem::render(move |_options, _window, _cx| {
+            div()
+                .text_sm()
+                .child(format!("喵Agent v{version} · 本地小模型工具箱"))
+        })
+        .id("settings-version-item");
+        let data_dir_item = SettingItem::render({
+            let data_dir = data_dir.clone();
+            move |_options, _window, cx| {
+                let theme = cx.theme().clone();
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(data_dir.display().to_string()),
+                    )
+                    .child(
+                        Button::new("settings-open-data-dir")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::FolderOpen)
+                            .on_click({
+                                let data_dir = data_dir.clone();
+                                move |_ev, _w, cx| crate::images::reveal_path(&data_dir, cx)
+                            }),
+                    )
+            }
+        })
+        .id("settings-data-dir-item");
+
+        let log_item = SettingItem::render({
+            let entity = entity.clone();
+            move |_options, _window, cx| {
+                let log_on = crate::logging::enabled();
+                let theme = cx.theme().clone();
+                let mut row = h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{}{}",
+                                if log_on { "" } else { "未开启，打开后写到 " },
+                                log_path.display()
+                            )),
+                    );
+                if log_on {
+                    row = row.child(
+                        Button::new("settings-open-log")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::FileText)
+                            .on_click({
+                            let log_path = log_path.clone();
+                            move |_ev, _w, cx| crate::images::reveal_path(&log_path, cx)
+                        }),
+                    );
+                }
+                row.child(Switch::new("settings-debug-log").checked(log_on).on_click({
+                    let entity = entity.clone();
+                    move |checked, _window, cx| {
+                        entity.update(cx, |this, cx| this.set_debug_log(*checked, cx));
+                    }
+                }))
+            }
+        })
+        .id("settings-log-item");
+
+        SettingPage::new("关于")
+            .icon(Icon::new(IconName::Info))
+            .group(
+                SettingGroup::new()
+                    .item(Self::heading("喵Agent"))
+                    .item(version_item)
+                    .item(data_dir_item),
+            )
+            .group(
+                SettingGroup::new()
+                    .item(Self::heading("运行日志"))
+                    .item(log_item)
+                    .footer({
+                        let entity = entity.clone();
+                        move |_window, _cx| {
+                            let entity = entity.clone();
+                            h_flex().w_full().justify_end().child(
+                                Button::new("settings-reload")
+                                    .outline()
+                                    .compact()
+                                    .label("从磁盘重载设置")
+                                    .on_click(move |_ev, window, cx| {
+                                        entity.update(cx, |this, cx| this.reload(window, cx))
+                                    }),
+                            )
+                        }
+                    }),
+            )
+    }
+
+    /// 分组标题。组件的分组一旦设了 `title`，左侧导航里这一页就会变成能折叠的子菜单，
+    /// 所以分组都不设标题，用这一行放在分组开头代替：外观和带标题的分组一样，搜索时这一行不显示。
+    fn heading(text: impl Into<SharedString>) -> SettingItem {
+        let text: SharedString = text.into();
+        SettingItem::render(move |_options, _window, cx| {
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .line_height(relative(1.25))
+                .child(text.clone())
+        })
+    }
+
+    /// 带标题的输入框。密钥类的输入框在创建时已经设成掩码显示。
+    /// 宽度和禁用状态照组件自带文本字段的做法来（横排时固定宽度，竖排时占满）。
+    fn input_item(title: &'static str, input: &Entity<InputState>) -> SettingItem {
+        let input = input.clone();
+        let label: SharedString = title.into();
+        SettingItem::new(
+            title,
+            SettingField::render(move |options: &RenderOptions, _window, _cx| {
+                let this = Input::new(&input)
+                    .aria_label(label.clone())
+                    .disabled(options.is_disabled())
+                    .with_size(options.size());
+                if options.layout().is_horizontal() {
+                    this.w_64().into_any_element()
+                } else {
+                    this.w_full().into_any_element()
+                }
+            }),
+        )
+    }
+
+    // ── 保存 ────────────────────────────────────────────────────────────────
+
+    fn save_agent(&mut self, cx: &mut Context<Self>) {
+        let model = self.input_agent_model.read(cx).value().trim().to_string();
+        let base_url = self.input_base_url.read(cx).value().trim().to_string();
+        self.agent = AgentConfig {
+            api_key: self.input_api_key.read(cx).value().trim().to_string(),
+            model: if model.is_empty() {
+                "deepseek-chat".to_string()
+            } else {
+                model
+            },
+            base_url: if base_url.is_empty() {
+                "https://api.deepseek.com".to_string()
+            } else {
+                base_url
+            },
+        };
+        self.agent.save();
     }
 
     /// 从磁盘重读设置，并同步回各个输入框。
@@ -113,10 +519,6 @@ impl SettingsPage {
             .output_dir
             .clone()
             .unwrap_or_else(|| s.output_dir().display().to_string());
-        self.input_baidu_token
-            .update(cx, |st, cx| st.set_value(s.baidu_token.clone(), window, cx));
-        self.input_baidu_model
-            .update(cx, |st, cx| st.set_value(s.baidu_model.clone(), window, cx));
         self.input_api_key
             .update(cx, |st, cx| st.set_value(self.agent.api_key.clone(), window, cx));
         self.input_agent_model
@@ -126,20 +528,7 @@ impl SettingsPage {
         self.input_output_dir
             .update(cx, |st, cx| st.set_value(shown_dir, window, cx));
         tlog("settings: 已从磁盘重载");
-        self.hint = "已重载".to_string();
-        cx.notify();
-    }
-
-    fn set_baidu_flag(&mut self, which: u8, value: bool, cx: &mut Context<Self>) {
-        self.settings.update(cx, |s, _| {
-            match which {
-                0 => s.baidu_use_orientation = value,
-                1 => s.baidu_use_unwarping = value,
-                _ => s.baidu_use_chart = value,
-            }
-            s.save();
-        });
-        cx.notify();
+        cx.refresh_windows();
     }
 
     fn set_theme(&mut self, theme: ThemeSetting, window: &mut Window, cx: &mut Context<Self>) {
@@ -148,32 +537,21 @@ impl SettingsPage {
             s.set_theme(theme);
             s.save();
         });
-        cx.notify();
     }
 
-    fn save_agent(&mut self, cx: &mut Context<Self>) {
-        self.agent = AgentConfig {
-            api_key: self.input_api_key.read(cx).value().trim().to_string(),
-            model: {
-                let m = self.input_agent_model.read(cx).value().trim().to_string();
-                if m.is_empty() {
-                    "deepseek-chat".to_string()
-                } else {
-                    m
-                }
-            },
-            base_url: {
-                let b = self.input_base_url.read(cx).value().trim().to_string();
-                if b.is_empty() {
-                    "https://api.deepseek.com".to_string()
-                } else {
-                    b
-                }
-            },
-        };
-        self.agent.save();
-        self.hint = "已保存".to_string();
-        cx.notify();
+    /// 调试日志的总开关：设置里记一份（下次启动还生效），当前这次运行立刻生效。
+    fn set_debug_log(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, _| {
+            s.debug_log = value;
+            s.save();
+        });
+        // 日志里留一行开关的痕迹：关的那一行要在关之前写，开的那一行要在开之后写。
+        if value {
+            crate::logging::set_enabled(true);
+        }
+        crate::logging::tlog(if value { "调试日志已打开" } else { "调试日志已关闭" });
+        crate::logging::set_enabled(value);
+        cx.refresh_windows();
     }
 
     /// 选一个新的结果保存目录。
@@ -202,358 +580,5 @@ impl SettingsPage {
                 });
             })
             .detach();
-    }
-
-    fn theme_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.read(cx).theme();
-        let entity = cx.entity();
-        let theme = cx.theme();
-        let button = Button::new("settings-theme")
-            .outline()
-            .compact()
-            .label(format!("{}  ▾", current.label()))
-            .dropdown_menu(move |menu, _window, _cx| {
-                let mut menu = menu;
-                for option in [
-                    ThemeSetting::System,
-                    ThemeSetting::Light,
-                    ThemeSetting::Dark,
-                ] {
-                    let e = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(option.label())
-                            .checked(option == current)
-                            .on_click(move |_ev, window, cx| {
-                                e.update(cx, |this: &mut SettingsPage, cx| {
-                                    this.set_theme(option, window, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
-        h_flex()
-            .w_full()
-            .justify_between()
-            .gap_3()
-            .child(div().text_sm().text_color(theme.foreground).child("主题"))
-            .child(button)
-            .into_any_element()
-    }
-
-    fn set_close_to_tray(&mut self, value: bool, cx: &mut Context<Self>) {
-        self.settings.update(cx, |s, _| {
-            s.close_to_tray = value;
-            s.save();
-        });
-        cx.notify();
-    }
-
-    /// 调试日志的总开关：设置里记一份（下次启动还生效），当前这次运行立刻生效。
-    fn set_debug_log(&mut self, value: bool, cx: &mut Context<Self>) {
-        self.settings.update(cx, |s, _| {
-            s.debug_log = value;
-            s.save();
-        });
-        // 日志里留一行开关的痕迹：关的那一行要在关之前写，开的那一行要在开之后写。
-        if value {
-            crate::logging::set_enabled(true);
-        }
-        crate::logging::tlog(if value { "调试日志已打开" } else { "调试日志已关闭" });
-        crate::logging::set_enabled(value);
-        cx.notify();
-    }
-
-    fn set_hotkey(&mut self, value: String, cx: &mut Context<Self>) {
-        self.settings.update(cx, |s, _| {
-            s.hotkey = value;
-            s.save();
-        });
-        cx.notify();
-    }
-
-    /// 截图识别的全局快捷键：下拉里选预设。托盘没起来时说明一句。
-    fn tray_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let current = self.settings.read(cx).hotkey.clone();
-        let shown = tray::HOTKEY_OPTIONS
-            .iter()
-            .find(|(value, _)| *value == current)
-            .map(|(_, label)| label.to_string())
-            .unwrap_or_else(|| current.clone());
-        let entity = cx.entity();
-        let button = Button::new("settings-hotkey")
-            .outline()
-            .compact()
-            .disabled(!tray::running())
-            .label(format!("{shown}  ▾"))
-            .dropdown_menu(move |menu, _window, _cx| {
-                let mut menu = menu;
-                for (value, label) in tray::HOTKEY_OPTIONS {
-                    let e = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(*label)
-                            .checked(*value == current)
-                            .on_click(move |_ev, _window, cx| {
-                                e.update(cx, |this: &mut SettingsPage, cx| {
-                                    this.set_hotkey(value.to_string(), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
-        let note = if tray::running() {
-            "在任何程序里按下都会框选屏幕，识别结果贴着选区弹出来"
-        } else {
-            "托盘没有启动（--no-tray，或这个平台暂不支持），快捷键不生效"
-        };
-        h_flex()
-            .w_full()
-            .justify_between()
-            .gap_3()
-            .py_1()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().text_sm().text_color(theme.foreground).child("截图识别快捷键"))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(note)),
-            )
-            .child(button)
-            .into_any_element()
-    }
-
-    fn check_row(&self, label: &'static str, on: bool, which: u8, cx: &mut Context<Self>) -> AnyElement {
-        Checkbox::new(("settings-baidu-flag", which as usize))
-            .label(label)
-            .checked(on)
-            .on_click(cx.listener(move |this, checked: &bool, _w, cx| {
-                this.set_baidu_flag(which, *checked, cx);
-            }))
-            .into_any_element()
-    }
-
-    fn field_row(label: &'static str, input: &Entity<InputState>, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .py_1()
-            .child(div().text_xs().text_color(theme.muted_foreground).child(label))
-            .child(div().w_full().child(Input::new(input)))
-            .into_any_element()
-    }
-
-    fn hint_row(&self, cx: &App) -> AnyElement {
-        div()
-            .text_xs()
-            .text_color(cx.theme().success)
-            .child(self.hint.clone())
-            .into_any_element()
-    }
-}
-
-impl Render for SettingsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let settings = self.settings.read(cx);
-        let baidu_use_orientation = settings.baidu_use_orientation;
-        let baidu_use_unwarping = settings.baidu_use_unwarping;
-        let baidu_use_chart = settings.baidu_use_chart;
-        let close_to_tray = settings.close_to_tray;
-        let version = env!("CARGO_PKG_VERSION");
-        let data_dir = crate::settings::data_dir();
-        // 复选框显示的是实际生效的状态（启动参数、环境变量也能打开日志），不是设置文件里的值
-        let log_on = crate::logging::enabled();
-        // log_file_path() 会顺手把日志文件建出来，关着的时候别碰磁盘
-        let log_path = if log_on {
-            crate::logging::log_file_path()
-        } else {
-            data_dir.join("run.log")
-        };
-
-        let general = GroupBox::new()
-            .title("通用")
-            .child(self.theme_row(cx))
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap_3()
-                    .py_1()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(div().text_sm().text_color(theme.foreground).child("推理线程"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("模型推理使用的 CPU 线程数"),
-                            ),
-                    )
-                    .child(threads_stepper(&self.settings, "settings", cx)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap_3()
-                    .py_1()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().text_color(theme.foreground).child("结果保存目录"))
-                            .child(div().w_full().child(Input::new(&self.input_output_dir).disabled(true))),
-                    )
-                    .child(
-                        Button::new("settings-pick-dir")
-                            .outline()
-                            .compact()
-                            .icon(IconName::FolderOpen)
-                            .label("更改")
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.pick_output_dir(window, cx)
-                            })),
-                    ),
-            )
-            .child(self.tray_row(cx))
-            .child(
-                Checkbox::new(("settings-tray", 0usize))
-                    .label("关闭窗口时缩到托盘（程序继续运行，右键托盘图标可以退出）")
-                    .checked(close_to_tray)
-                    .on_click(cx.listener(|this, checked: &bool, _w, cx| {
-                        this.set_close_to_tray(*checked, cx)
-                    })),
-            );
-
-        let ocr = GroupBox::new()
-            .title("文字识别 · 百度 AI Studio（云端，可选）")
-            .child(Self::field_row("Token", &self.input_baidu_token, cx))
-            .child(Self::field_row("云端模型", &self.input_baidu_model, cx))
-            .child(self.check_row("方向矫正", baidu_use_orientation, 0, cx))
-            .child(self.check_row("去畸变", baidu_use_unwarping, 1, cx))
-            .child(self.check_row("图表识别", baidu_use_chart, 2, cx));
-
-        let agent = GroupBox::new()
-            .title("问 AI（OpenAI 兼容接口）")
-            .child(Self::field_row("接口地址", &self.input_base_url, cx))
-            .child(Self::field_row("API Key", &self.input_api_key, cx))
-            .child(Self::field_row("模型", &self.input_agent_model, cx));
-
-        let actions = h_flex()
-            .gap_2()
-            .child(
-                Button::new("settings-save-ocr")
-                    .primary()
-                    .compact()
-                    .label("保存识别设置")
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.save_ocr(cx))),
-            )
-            .child(
-                Button::new("settings-save-agent")
-                    .primary()
-                    .compact()
-                    .label("保存问 AI 设置")
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.save_agent(cx))),
-            )
-            .child(
-                Button::new("settings-reload")
-                    .outline()
-                    .compact()
-                    .label("从磁盘重载")
-                    .on_click(cx.listener(|this, _ev, window, cx| this.reload(window, cx))),
-            )
-            .child(self.hint_row(cx));
-
-        let about = GroupBox::new().title("关于").child(
-            v_flex()
-                .gap_1()
-                .py_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child(format!("喵Agent v{version} · 本地小模型工具箱")),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("数据目录：{}", data_dir.display())),
-                        )
-                        .child(
-                            Button::new("settings-open-data-dir")
-                                .ghost()
-                                .compact()
-                                .icon(IconName::FolderOpen)
-                                .on_click(move |_ev, _w, cx| {
-                                    crate::images::reveal_path(&data_dir, cx)
-                                }),
-                        ),
-                )
-                .child({
-                    let log_text = if log_on {
-                        format!("运行日志：{}", log_path.display())
-                    } else {
-                        format!("运行日志：未开启，打开后写到 {}", log_path.display())
-                    };
-                    let mut row = h_flex().gap_2().child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(log_text),
-                    );
-                    if log_on {
-                        row = row.child(
-                            Button::new("settings-open-log")
-                                .ghost()
-                                .compact()
-                                .icon(IconName::FileText)
-                                .on_click(move |_ev, _w, cx| {
-                                    crate::images::reveal_path(&log_path, cx)
-                                }),
-                        );
-                    }
-                    row.child(
-                        Checkbox::new(("settings-debug-log", 0usize))
-                            .label("记录调试日志")
-                            .checked(log_on)
-                            .on_click(cx.listener(|this, checked: &bool, _w, cx| {
-                                this.set_debug_log(*checked, cx)
-                            })),
-                    )
-                }),
-        );
-
-        div()
-            .id("settings-scroll")
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(880.))
-                    .p_5()
-                    .gap_4()
-                    .child(page_header(
-                        "设置",
-                        "改动会立即保存到 ~/.miaocr/settings.json。",
-                        div().into_any_element(),
-                        cx,
-                    ))
-                    .child(general)
-                    .child(ocr)
-                    .child(agent)
-                    .child(actions)
-                    .child(about),
-            )
     }
 }

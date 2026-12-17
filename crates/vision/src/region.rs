@@ -15,18 +15,7 @@ use windows::{
 };
 
 use crate::engines::{clear_engines_except, ocr_oar_ocr, ocr_ocr_rs, ocr_paddle, ocr_rapid};
-use crate::native::ocr_baidu_aistudio;
 use crate::{binarize_bgra, ocr_tesseract, BackendType};
-
-/// 百度 AI Studio 云端 OCR 的参数。
-#[derive(Debug, Clone, Default)]
-pub struct BaiduOptions<'a> {
-    pub token: &'a str,
-    pub model: &'a str,
-    pub use_orientation: bool,
-    pub use_unwarping: bool,
-    pub use_chart: bool,
-}
 
 /// 自动挑选本机已装好的最佳本地 OCR 引擎，顺序是 PP-OCRv6、PP-OCRv5、系统原生。
 pub fn best_local_backend() -> BackendType {
@@ -44,7 +33,8 @@ pub fn best_local_backend() -> BackendType {
 
 /// 识别一张已有的图片（拖进来的文件、剪贴板里的截图等）。
 pub fn ocr_image(img: &image::DynamicImage, backend: BackendType) -> Result<String> {
-    ocr_image_with(img, backend, &BaiduOptions::default())
+    let (bgra, width, height) = to_bgra(img);
+    ocr_bgra(bgra, width, height, backend)
 }
 
 /// RGBA 图片转 BGRA 字节。两边都小于 500x400 的小图放大 2 倍，提高识别精度。
@@ -61,16 +51,6 @@ fn to_bgra(img: &image::DynamicImage) -> (Vec<u8>, u32, u32) {
         px.swap(0, 2);
     }
     (bytes, width, height)
-}
-
-/// 识别一张已有的图片，并带上云端引擎的参数。
-pub fn ocr_image_with(
-    img: &image::DynamicImage,
-    backend: BackendType,
-    baidu: &BaiduOptions<'_>,
-) -> Result<String> {
-    let (bgra, width, height) = to_bgra(img);
-    ocr_bgra(bgra, width, height, backend, baidu)
 }
 
 /// 截取一块屏幕区域，返回 RGBA 图片。坐标和尺寸都是物理像素。
@@ -126,11 +106,6 @@ pub fn ocr_region(
     width: u32,
     height: u32,
     backend: BackendType,
-    baidu_token: &str,
-    baidu_model: &str,
-    baidu_use_orientation: bool,
-    baidu_use_unwarping: bool,
-    baidu_use_chart: bool,
 ) -> Result<String> {
     let img = match capture_region(x, y, width, height) {
         Ok(img) => img,
@@ -140,19 +115,7 @@ pub fn ocr_region(
     };
     let (bgra, final_width, final_height) = to_bgra(&img);
 
-    ocr_bgra(
-        bgra,
-        final_width,
-        final_height,
-        backend,
-        &BaiduOptions {
-            token: baidu_token,
-            model: baidu_model,
-            use_orientation: baidu_use_orientation,
-            use_unwarping: baidu_use_unwarping,
-            use_chart: baidu_use_chart,
-        },
-    )
+    ocr_bgra(bgra, final_width, final_height, backend)
 }
 
 /// 对一张 BGRA 图纸调用所选引擎识别。屏幕选区和文件图片最终都走这里。
@@ -161,7 +124,6 @@ pub fn ocr_bgra(
     width: u32,
     height: u32,
     backend: BackendType,
-    baidu: &BaiduOptions<'_>,
 ) -> Result<String> {
     // 仅对 WindowsNative 和 Tesseract 应用二值化预处理（深度学习模型直接基于原图推理效果更好）
     if backend == BackendType::WindowsNative || backend == BackendType::Tesseract {
@@ -247,16 +209,6 @@ pub fn ocr_bgra(
         BackendType::Tesseract => Ok(clean(ocr_tesseract(&bgra, width, height)?)),
         BackendType::PaddleOcr => Ok(clean(ocr_paddle(&bgra, width, height)?)),
         BackendType::RapidOcr => Ok(clean(ocr_rapid(&bgra, width, height)?)),
-        BackendType::BaiduAiStudio => ocr_baidu_aistudio(
-            &bgra,
-            width,
-            height,
-            baidu.token,
-            baidu.model,
-            baidu.use_orientation,
-            baidu.use_unwarping,
-            baidu.use_chart,
-        ),
         BackendType::OcrRs => Ok(clean(ocr_ocr_rs(&bgra, width, height)?)),
         BackendType::OarOcr => Ok(clean(ocr_oar_ocr(&bgra, width, height)?)),
     }

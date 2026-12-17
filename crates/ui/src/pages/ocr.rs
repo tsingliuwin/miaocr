@@ -25,7 +25,7 @@ use vision::{BackendType, InstallState};
 use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
 use crate::mac_perm;
-use crate::ocr_worker::{BaiduCfg, OcrJob, Region};
+use crate::ocr_worker::{OcrJob, Region};
 use crate::popup::PopupKind;
 use crate::settings::AppSettings;
 use crate::workbench::{
@@ -53,7 +53,6 @@ fn engine_options() -> Vec<(&'static str, BackendType)> {
         ("Tesseract（传统多语言）", BackendType::Tesseract),
         ("PaddleOCR-json（外置）", BackendType::PaddleOcr),
         ("RapidOCR-json（外置）", BackendType::RapidOcr),
-        ("百度 AI Studio（云端）", BackendType::BaiduAiStudio),
     ]);
     list
 }
@@ -68,14 +67,16 @@ pub(crate) fn default_backend() -> BackendType {
 }
 
 /// 从 settings.json 的 `selected_backend`（BackendType::log_name）还原引擎。
+/// 认不出来的名字（包括已经删掉的百度云端引擎 `BaiduAiStudio`）回落到默认引擎。
 pub(crate) fn backend_from_name(name: &str) -> BackendType {
     match name {
         "MacNative" => BackendType::MacNative,
         "WindowsNative" => BackendType::WindowsNative,
         "Tesseract" => BackendType::Tesseract,
-        "PaddleOcr" => BackendType::PaddleOcr,
-        "RapidOcr" => BackendType::RapidOcr,
-        "BaiduAiStudio" => BackendType::BaiduAiStudio,
+        // `log_name()` 写进设置文件的是 "PaddleOCR" / "RapidOCR"，以前只认下面另一种写法，
+        // 这两个引擎选了之后重启就变回默认引擎
+        "PaddleOcr" | "PaddleOCR" => BackendType::PaddleOcr,
+        "RapidOcr" | "RapidOCR" => BackendType::RapidOcr,
         "OcrRs" => BackendType::OcrRs,
         "OarOcr" => BackendType::OarOcr,
         _ => default_backend(),
@@ -244,14 +245,9 @@ impl OcrPage {
         }
     }
 
-    /// 首页或其它页面把一组文件交给这里。
+    /// 其它页面把一组文件交给这里。
     pub(crate) fn add_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         self.receive_paths(paths, cx);
-    }
-
-    /// 首页或其它页面把一张图片交给这里。
-    pub(crate) fn add_image(&mut self, image: DynamicImage, label: &str, cx: &mut Context<Self>) {
-        self.receive_image(image, label, cx);
     }
 
     /// 显示一条会自动消失的提示。
@@ -266,18 +262,6 @@ impl OcrPage {
     }
 
     // ── 引擎 ────────────────────────────────────────────────────────────────
-
-    /// 百度云端 OCR 参数（来自 settings.json）。
-    fn baidu_cfg(&self, cx: &App) -> BaiduCfg {
-        let s = self.settings.read(cx);
-        BaiduCfg {
-            token: s.baidu_token.clone(),
-            model: s.baidu_model().to_string(),
-            use_orientation: s.baidu_use_orientation,
-            use_unwarping: s.baidu_use_unwarping,
-            use_chart: s.baidu_use_chart,
-        }
-    }
 
     fn set_backend(&mut self, backend: BackendType, cx: &mut Context<Self>) {
         self.backend = backend;
@@ -469,7 +453,7 @@ impl OcrPage {
         }
         let entity = cx.entity();
         let jobs = self.jobs.clone();
-        let (backend, baidu) = (self.backend, self.baidu_cfg(cx));
+        let backend = self.backend;
         tlog("start_snip: 等待选区");
         window
             .spawn(cx, async move |cx: &mut AsyncWindowContext| {
@@ -511,7 +495,6 @@ impl OcrPage {
                         w,
                         h,
                         backend,
-                        baidu,
                         resp: tx,
                     })
                     .is_err()
@@ -573,17 +556,16 @@ impl OcrPage {
                 // 等覆盖窗口完全关闭，避免把选区蒙层截进去
                 Timer::after(Duration::from_millis(120)).await;
                 loop {
-                    let snap = cx.update_entity(&entity, |s: &mut Self, cx: &mut Context<Self>| {
+                    let snap = cx.update_entity(&entity, |s: &mut Self, _cx: &mut Context<Self>| {
                         (
                             s.live.poll_gen,
                             s.live.paused,
                             s.live.busy,
                             s.live.region,
                             s.backend,
-                            s.baidu_cfg(cx),
                         )
                     });
-                    let (cur_gen, paused, busy, region, backend, baidu) = snap;
+                    let (cur_gen, paused, busy, region, backend) = snap;
                     if cur_gen != gen {
                         break;
                     }
@@ -607,7 +589,6 @@ impl OcrPage {
                             w,
                             h,
                             backend,
-                            baidu,
                             resp: resp_tx,
                         })
                         .is_err()
@@ -732,13 +713,11 @@ impl OcrPage {
 
         let jobs = self.jobs.clone();
         let backend = self.backend;
-        let baidu = self.baidu_cfg(cx);
         let (tx, rx) = smol::channel::bounded::<anyhow::Result<String>>(1);
         let sent = jobs
             .send(OcrJob::ImageOcr {
                 image,
                 backend,
-                baidu,
                 resp: tx,
             })
             .is_ok();
@@ -1551,5 +1530,28 @@ impl Render for OcrPage {
                     .child(input)
                     .child(result),
             )
+    }
+}
+
+
+#[cfg(test)]
+mod backend_tests {
+    // 这个文件 glob 引入了 gpui_kit，它导出的 test 宏会盖掉内置的 #[test]，所以只导入要测的东西
+    use super::{backend_from_name, default_backend, engine_options};
+
+    /// 百度云端引擎已经删掉：旧配置里选的它要回落到默认引擎
+    #[test]
+    fn removed_cloud_engine_falls_back_to_default() {
+        assert_eq!(backend_from_name("BaiduAiStudio"), default_backend());
+    }
+
+    /// 下拉里的每个引擎，存成名字再读回来还是它自己
+    #[test]
+    fn every_engine_option_round_trips_through_its_saved_name() {
+        let options = engine_options();
+        assert!(options.len() >= 3);
+        for (_, backend) in options {
+            assert_eq!(backend_from_name(backend.log_name()), backend);
+        }
     }
 }

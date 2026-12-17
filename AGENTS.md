@@ -39,16 +39,25 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 ### `crates/ui/src` 模块
 
 - `main.rs` — 入口，只做启动：日志钩子、运行时初始化、开主窗口、解析启动参数
-- `app.rs` — 根视图 `AppShell`：标题栏 + 侧栏导航 + 路由 + 状态条；`Route { Home, Tool(id), Models, Settings }`
+- `app.rs` — 根视图 `AppShell`：标题栏 + 侧栏导航 + 路由 + 状态条；`Route { Home, Tool(id), Models }`（设置是弹窗，不占路由）
 - `pages/ocr.rs` — 文字识别专页（屏幕选区实时识别 + 图片队列）；`pages/tool.rs` — 其余应用共用的通用工作台；
   `pages/asr.rs` — 语音识别（文件 / 录音 → 带时间戳的文字，TXT / SRT 导出）；`pages/tts.rs` — 语音合成（文字 → 语音）
-- `pages/chat.rs` — 「问 AI」对话页；`pages/compose/translate.rs` — 截图翻译朗读（流水线）；
+- `pages/chat.rs` — 首页：「问 AI」对话页（启动就停在这一页，侧栏第一项；把文件拖进来会转交给对应的工具页；
+  底部输入框是白底圆角细边框，不套灰色卡片；右上角只有「新对话」，模型名是输入框里的纯文字）；`pages/compose/translate.rs` — 截图翻译朗读（流水线）；
   `pages/compose/live.rs` — 实时字幕（自己的线程管录音、重采样、流式识别）
 - `agent_bridge.rs` — 问 AI 的界面桥：系统提示词快照、`chat_turn`（后台线程跑一轮对话，工具调用经 `TurnObserver` 发事件）
 - `tray.rs` — 托盘图标 + 全局快捷键（独立线程，动作写进全局队列由 `AppShell::tick` 轮询）；`popup.rs` — 截图识别结果浮窗
   （独立窗口，贴着选区放）；`platform.rs` — 磁盘剩余空间、显示器缩放（`monitor_of`）
   托盘和「缩到托盘」是自研的过渡实现，以后要换成组件，见下面「gpui 在 Windows 上没有隐藏窗口的接口」一条
-- `home.rs` / `models_page.rs` / `settings_page.rs` — 首页、模型管理、设置
+- `models_page.rs` — 模型管理（没有单独的首页文件：首页就是 `pages/chat.rs`）
+- `settings_page.rs` — 设置弹窗的内容：gpui-component 的 `Dialog` 里放组件自带的 `Settings`（左侧导航 + 右侧分组设置项，
+  页面是 通用 / 快捷键 / 模型 / 关于）。从标题栏的设置图标打开，
+  不占侧栏位置；改动即时保存。标题栏的主题、置顶按钮保留，弹窗里的「主题」「窗口置顶」和它们是同一份状态。
+  左侧导航只列页面、不折叠：分组的 `title` 一旦设了，导航里那一页就会变成能折叠的子菜单，所以分组都不设标题，
+  用 `SettingsPage::heading` 在每组开头放一行标题。项目主打本地模型：百度 AI Studio 云端 OCR 引擎已经整套删掉
+  （2026-12-17：`vision` 里的云端调用和 `BackendType::BaiduAiStudio`、`settings.json` 的 `baidu_*` 字段、
+  Agent 的 OCR 工具里的 `baidu`），以后不要再加云端模型的配置入口。旧设置文件里残留的 `baidu_token` 读取时被忽略，
+  `selected_backend` 还指着它的话回落到默认引擎
 - `settings.rs`（`~/.miaocr` 配置）、`logging.rs`（run.log / panic.log）、`images.rs`（图片解码与渲染图转换）
 - `worker.rs`（把 `App::run` 放到后台线程并回传进度）、`ocr_worker.rs`（常驻 OCR 线程：选区、截屏、OCR）
 - `capture.rs` / `region_picker.rs` / `overlay.rs` — 框选与截屏（Windows 原生 GDI 覆盖层；其它平台全屏覆盖窗口）
@@ -82,10 +91,10 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   它比离线模型弱，同一句话听出来的字可能不一样）
   GPU 对比测试另加 `MIAOCR_TEST_GPU=1`，并且要让测试进程找得到 `DirectML.dll`（把 `target\debug` 加进
   `PATH`）；它会切换全局推理设备，必须单独跑：`cargo test -p vision --lib gpu_ -- --test-threads=1 --nocapture`
-- 调试启动参数：`--page <home|models|settings|chat|应用 id>` 直接打开某页（应用 id 如 `ocr`、`matting`、
+- 调试启动参数：`--page <home|models|settings|应用 id>` 直接打开某页（`home` 是「问 AI」对话页，`chat` 是它的别名；应用 id 如 `ocr`、`matting`、
   `formula`、`table`、`asr`、`tts`、`snap-translate`、`idphoto`、`live-caption`）；`--open <文件>`（可重复）启动后交给对应页面
   （图片 → 文字识别，音频 → 语音识别，`.txt` / `.md` → 语音合成）；
-  `--probe` 启动 1 秒后进入选区；`--settings` 等同 `--page settings`；
+  `--probe` 启动 1 秒后进入选区；`--settings`（等同 `--page settings`）启动后直接打开设置弹窗；
   `--no-focus` 开窗但不抢焦点；`--no-tray` 不启动托盘和快捷键（调试脚本必须带，免得抢走用户自己那份程序的快捷键）；
   `--popup <文字>` 弹一个结果浮窗；`--snip` 启动后直接走一遍截图识别（配 `MIAOCR_SNIP_REGION=x,y,w,h` 不弹选区）；
   `--log` 打开调试日志（默认不记日志，见下面 gpui 一节；验证脚本要看日志就带上）
@@ -94,6 +103,9 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   `MIAOCR_DEVICE=gpu` 让 ONNX 模型走 DirectML（实验开关，界面上没有：GT 730 上真实模型跑不了，
   结论见 `docs/ARCHITECTURE.md`「推理设备」）；`MIAOCR_LOG=1` 等同 `--log`，`MIAOCR_LOG=0` 用来压掉设置里的日志开关
 - 只跑测试不会更新 `target\debug\miaocr.exe`，验证界面前要先单独执行一次 `.\scripts\build.ps1`
+- **开发迭代用 debug 构建，不要每次构建 release**：改完就 `.\scripts\build.ps1`（只动了 ui crate 时 10–40 秒），
+  然后直接启动 `target\debug\miaocr.exe` 给用户看。release 构建（改一行也要约 2.5 分钟重新链接）、`package.ps1`
+  和全量测试只在要安装包、要发版、改了逻辑或提交之前才做。
 - `3rd_party/` 下的 ocr-rs / oar-ocr 是第三方源码依赖，谨慎改动
 
 ### 构建前置（Windows / MSVC）
@@ -120,6 +132,9 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
    `scripts/build.ps1` 结束时会自动 `icacls /setintegritylevel medium`。别的测试用 exe（examples 等）
    没人修：Low 级进程里 `Shell_NotifyIconW` 会报拒绝访问（错误 5），托盘图标加不上，
    测托盘前要先手动给那个 exe 提标签（每次重新构建后都要再提）。
+7. `target\debug\miaocr.exe` 正在运行时链接会失败（`failed to remove file …miaocr.exe`，拒绝访问 os error 5），
+   运行中的实例还锁着同目录的 `DirectML.dll`。`build.ps1` 发现 `DirectML.dll` 已经是同一份就不再拷贝，
+   不会因为它被占用而中断；要一边开着程序一边重新构建，先把运行中的 exe 改个名再构建。
 
 ### 音频引擎（sherpa-onnx）
 
@@ -139,6 +154,21 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 ### gpui-kit 0.13 的几个坑
 
 - `open_window` 返回 `Task<Result<…>>`，必须 `.detach_and_log_err(cx)`，直接丢弃等于取消开窗。
+- 弹窗（`WindowExt::open_dialog` 这类窗口级覆盖层）挂在窗口的组件根节点上，那个节点要等 `open_window` 的构建闭包返回后才建好：
+  在构建闭包里直接开弹窗会 panic（`component window state is missing`），要用 `window.defer` 推迟到这次更新之后。
+  弹窗的内容闭包每次重画都会被调用，里面只搭界面，不要在里面创建实体。
+- 实体在自己的构造过程中不能被读：`cx.new(|cx| AppShell::new(..))` 期间别的代码 `read` 它会 panic
+  （`cannot read … while it is already being updated`）。构造时只存对方的 `WeakEntity`，需要的状态等构造完成后由对方推过来
+  （如 `SettingsPage::set_topmost`）。
+- 组件自带的文字默认是英文（下拉的「请选择」、设置导航里的搜索框）：`gpui_kit::init` 之后调 `gpui_kit::component::set_locale("zh-CN")`。
+- `SettingItem` 里放自定义字段（`SettingField::render`）时组件不给宽度，`Input` 会缩成一条缝：照组件自带文本字段的写法来——
+  横排 `w_64()`、竖排 `w_full()`，并带上 `options.is_disabled()` 和 `options.size()`（要引入 `Sizable`、`AxisExt`）。
+- `Settings` 的左侧导航没有「关闭折叠」的开关：一页里有两个以上分组、且分组带 `title` 时，这一项会带箭头，
+  点开能展开成分组子项。要纯列表就别给分组设 `title`（用户 2026-12-16 要求导航不折叠），标题用 `SettingItem::render`
+  的一行文字放在分组开头代替（这种行在搜索时不显示）。
+- 「外层容器自己画边框」的文本区（首页输入框就是这样）：`Textarea::new(..).appearance(false)` 去掉文本区自己的
+  底色、边框和聚焦环；聚焦状态用 `state.focus_handle(cx).is_focused(window)` 读，并在收到 `InputEvent::Focus` / `Blur`
+  时 `cx.notify()`，不然边框换了颜色也不会重画。
 - 组件的样式与交互方法（`w`、`on_click`、`hover`、`on_drop`…）都**按值接收 `self`**：
   用链式调用或 `x = x.method(..)`，当语句调用会把值移走。
 - **渲染过程中不能读页面自己的实体**：在 `render` 里 `cx.entity().read(cx)` 会 panic
@@ -159,7 +189,7 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 - **元素 ID 重复会让 debug 构建直接 panic**：`Duplicate a11y node id … In a release build, this node would be
   silently discarded`。gpui 只在无障碍树被激活时（有屏幕阅读器或别的无障碍客户端在监听）才检查，所以时有时无；
   release 构建只是悄悄丢掉那个节点。同一段代码渲染多份时，ID 要带上能区分实例的前缀
-  （首页的下载按钮是 `home-download-{应用}-{模型包}`：同一个模型包会出现在好几张卡片上）。
+  （比如消息列表里的条目用 `("chat-entry", 行号)`）。
 - **退出要两步**：`cx.shutdown()` 只收掉窗口和退出回调，消息循环还在；要真正结束进程得再 `cx.quit()`。
 - **gpui 在 Windows 上没有隐藏窗口的接口**（`App::hide()` 是空实现），`minimize_window()` 之后任务栏上还占着一个按钮。
   「缩到托盘」用 `win_top::hide`（Win32 `ShowWindow(SW_HIDE)`）。叫回来的流程在 `AppShell::reveal`：

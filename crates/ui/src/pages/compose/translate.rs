@@ -29,7 +29,7 @@ use smol::Timer;
 use crate::app::{h_flex, v_flex};
 use crate::images::{self, PREVIEW_EDGE};
 use crate::logging::tlog;
-use crate::ocr_worker::{BaiduCfg, OcrJob};
+use crate::ocr_worker::OcrJob;
 use crate::settings::AppSettings;
 use crate::workbench::{
     card, divider, drop_placeholder, format_duration, input_actions, labeled_row, page_header,
@@ -1096,7 +1096,6 @@ fn recognize_on_worker(
     jobs.send(OcrJob::ImageOcr {
         image: image.clone(),
         backend: vision::best_local_backend(),
-        baidu: BaiduCfg::default(),
         resp: tx,
     })
     .map_err(|_| "OCR 工作线程已退出".to_string())?;

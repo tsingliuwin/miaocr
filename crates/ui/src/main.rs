@@ -19,7 +19,6 @@ use smol::Timer;
 mod agent_bridge;
 mod app;
 mod capture;
-mod home;
 mod icons;
 mod images;
 mod logging;
@@ -123,8 +122,11 @@ fn main() {
                 tlog(&format!("推理设备：{}（MIAOCR_DEVICE）", device.label()));
             }
             let start_files = files.clone();
+            let open_settings = open_settings_at_start(&args);
 
             gpui_kit::init(cx);
+            // 组件自带的文字（下拉的「请选择」、设置导航里的搜索框等）用中文
+            gpui_kit::component::set_locale("zh-CN");
             load_fonts(cx);
             let theme = settings.read(cx).theme();
 
@@ -169,6 +171,15 @@ fn main() {
                     let shell = cx.new(|cx| {
                         AppShell::new(window, jobs.clone(), settings.clone(), route.clone(), cx)
                     });
+                    // `--settings` / `--page settings`：启动后直接打开设置弹窗。
+                    // 弹窗挂在窗口的组件根节点上，那个节点要等 open_window 的这个闭包返回后才建好，
+                    // 所以推迟到这次更新结束后再开。
+                    if open_settings {
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            shell.update(cx, |shell, cx| shell.open_settings(window, cx));
+                        });
+                    }
                     // 启动时带上的文件（拖到 exe 上、或命令行传入）直接交给对应的页面。
                     if !start_files.is_empty() {
                         shell.update(cx, |shell, cx| shell.open_files(start_files.clone(), cx));
@@ -204,17 +215,15 @@ fn main() {
 
 /// 启动参数决定打开哪一页。配合截图脚本逐页检查界面。
 fn start_route(args: &[String]) -> Route {
-    if args.iter().any(|a| a == "--settings") {
-        return Route::Settings;
-    }
     let Some(index) = args.iter().position(|a| a == "--page") else {
         return Route::Home;
     };
     match args.get(index + 1).map(String::as_str) {
         Some("models") => Route::Models,
-        Some("settings") => Route::Settings,
-        Some("chat") => Route::Chat,
-        Some("home") | None => Route::Home,
+        // 设置是弹窗，由 open_settings_at_start 打开；这里只要有一页垫着
+        Some("settings") => Route::Home,
+        // 首页就是对话页，两个名字都认
+        Some("chat") | Some("home") | None => Route::Home,
         Some(id) => match apps::get(id) {
             Some(app) => Route::Tool(app.meta().id),
             None => {
@@ -223,6 +232,12 @@ fn start_route(args: &[String]) -> Route {
             }
         },
     }
+}
+
+/// `--settings` 或 `--page settings`：启动后直接打开设置弹窗。
+fn open_settings_at_start(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--settings")
+        || args.windows(2).any(|pair| pair[0] == "--page" && pair[1] == "settings")
 }
 
 /// 命令行里的 `--open <路径>`（可重复）：启动后直接把这些文件交给能处理它们的页面。
@@ -239,9 +254,7 @@ fn route_label(route: &Route) -> &'static str {
     match route {
         Route::Home => "home",
         Route::Tool(id) => apps::get(id).map(|a| a.meta().name).unwrap_or(id),
-        Route::Chat => "chat",
         Route::Models => "models",
-        Route::Settings => "settings",
     }
 }
 

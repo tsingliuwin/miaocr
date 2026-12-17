@@ -74,16 +74,6 @@ fn default_hotkey() -> String {
 pub struct AppSettings {
     #[serde(default)]
     pub selected_backend: Option<String>,
-    #[serde(default)]
-    pub baidu_token: String,
-    #[serde(default)]
-    pub baidu_model: String,
-    #[serde(default)]
-    pub baidu_use_orientation: bool,
-    #[serde(default)]
-    pub baidu_use_unwarping: bool,
-    #[serde(default)]
-    pub baidu_use_chart: bool,
 
     /// 主题：`system` / `light` / `dark`。
     #[serde(default)]
@@ -111,11 +101,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             selected_backend: None,
-            baidu_token: String::new(),
-            baidu_model: String::new(),
-            baidu_use_orientation: false,
-            baidu_use_unwarping: false,
-            baidu_use_chart: false,
             theme: None,
             threads: 0,
             output_dir: None,
@@ -159,15 +144,6 @@ impl AppSettings {
             return crate::tray::parse_hotkey(crate::tray::DEFAULT_HOTKEY);
         }
         crate::tray::parse_hotkey(text)
-    }
-
-    /// 百度云端模型：空值回落到默认模型。
-    pub fn baidu_model(&self) -> &str {
-        if self.baidu_model.trim().is_empty() {
-            "PaddleOCR-VL-1.6"
-        } else {
-            &self.baidu_model
-        }
     }
 
     pub fn theme(&self) -> ThemeSetting {
@@ -277,19 +253,9 @@ impl AgentConfig {
 mod tests {
     use super::*;
 
+    /// 旧的设置文件照样能读：缺的新字段取默认值，已经删掉的字段（百度云端引擎的 token）被忽略
     #[test]
-    fn baidu_model_falls_back_when_empty() {
-        let s = AppSettings::default();
-        assert_eq!(s.baidu_model(), "PaddleOCR-VL-1.6");
-        let s2 = AppSettings {
-            baidu_model: "custom".into(),
-            ..Default::default()
-        };
-        assert_eq!(s2.baidu_model(), "custom");
-    }
-
-    #[test]
-    fn old_settings_file_without_new_fields_still_loads() {
+    fn old_settings_file_still_loads() {
         let json = r#"{"selected_backend":"OarOcr","baidu_token":"t"}"#;
         let s: AppSettings = serde_json::from_str(json).unwrap();
         assert_eq!(s.selected_backend.as_deref(), Some("OarOcr"));

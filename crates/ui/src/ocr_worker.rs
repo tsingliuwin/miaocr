@@ -18,16 +18,6 @@ use std::sync::Arc;
 
 use vision::BackendType;
 
-/// 百度 AI Studio 云端 OCR 参数（来自 ~/.miaocr/settings.json）。
-#[derive(Clone, Default)]
-pub struct BaiduCfg {
-    pub token: String,
-    pub model: String,
-    pub use_orientation: bool,
-    pub use_unwarping: bool,
-    pub use_chart: bool,
-}
-
 /// 选区截屏的应答：整屏 BMP 字节 + 屏幕尺寸 + 屏幕原点（多显示器坐标）。
 #[cfg(not(target_os = "windows"))]
 pub struct CaptureResult {
@@ -59,7 +49,6 @@ pub enum OcrJob {
         w: u32,
         h: u32,
         backend: BackendType,
-        baidu: BaiduCfg,
         resp: smol::channel::Sender<anyhow::Result<String>>,
     },
     /// 截取一块屏幕区域并返回图片，给图片类工具当输入。
@@ -74,7 +63,6 @@ pub enum OcrJob {
     ImageOcr {
         image: image::DynamicImage,
         backend: BackendType,
-        baidu: BaiduCfg,
         resp: smol::channel::Sender<anyhow::Result<String>>,
     },
     /// 跑一个声明在常驻线程上执行的应用，事件写进 `events`。
@@ -117,24 +105,12 @@ pub fn spawn_ocr_worker() -> Sender<OcrJob> {
                         w,
                         h,
                         backend,
-                        baidu,
                         resp,
                     } => {
                         let t0 = std::time::Instant::now();
                         crate::logging::safe_eprint(&format!("[wk] 收到 Region 任务 ({x},{y},{w}x{h}, {backend:?})"));
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            vision::ocr_region(
-                                x,
-                                y,
-                                w,
-                                h,
-                                backend,
-                                &baidu.token,
-                                &baidu.model,
-                                baidu.use_orientation,
-                                baidu.use_unwarping,
-                                baidu.use_chart,
-                            )
+                            vision::ocr_region(x, y, w, h, backend)
                         }))
                         .unwrap_or_else(|p| Err(anyhow::anyhow!("OCR 引擎线程 panic: {p:?}")));
                         crate::logging::safe_eprint(&format!(
@@ -157,22 +133,11 @@ pub fn spawn_ocr_worker() -> Sender<OcrJob> {
                     OcrJob::ImageOcr {
                         image,
                         backend,
-                        baidu,
                         resp,
                     } => {
                         let t0 = std::time::Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            vision::ocr_image_with(
-                                &image,
-                                backend,
-                                &vision::BaiduOptions {
-                                    token: &baidu.token,
-                                    model: &baidu.model,
-                                    use_orientation: baidu.use_orientation,
-                                    use_unwarping: baidu.use_unwarping,
-                                    use_chart: baidu.use_chart,
-                                },
-                            )
+                            vision::ocr_image(&image, backend)
                         }))
                         .unwrap_or_else(|p| Err(anyhow::anyhow!("OCR 引擎线程 panic: {p:?}")));
                         crate::logging::safe_eprint(&format!(

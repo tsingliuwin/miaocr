@@ -1,13 +1,14 @@
-//! 「问 AI」对话页：消息列表加一个输入框。
+//! 首页：「问 AI」对话页，消息列表加一个输入框。
 //!
-//! 模型能调用工具箱里的全部工具：截屏、OCR、剪贴板，以及应用注册表里的每一个应用
-//!（`app_<id>`）。途中的工具调用逐条显示，可以随时停。对话在后台线程上跑
-//!（`agent_bridge::chat_turn`），界面线程只收事件。
+//! 程序启动就在这一页：用户直接对话，模型去调用各个本地小模型。模型能调用工具箱里的全部工具
+//!（截屏、OCR、剪贴板，以及应用注册表里的每一个应用 `app_<id>`）。途中的工具调用逐条显示，
+//! 可以随时停。对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
+//! 把文件拖到这一页上，会交给能处理它的工具页（和以前首页的投放区一样）。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
@@ -16,25 +17,24 @@ use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedi
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use llm::ChatMessage;
 use smol::Timer;
 
 use crate::agent_bridge::{self, AgentContext, ChatEvent};
-use crate::app::{h_flex, v_flex, AppShell, Route};
+use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
 use crate::settings::AgentConfig;
-use crate::workbench::{card, page_header};
 
-/// `--page chat` 用的页面 id。
-pub const CHAT_PAGE_ID: &str = "chat";
 /// 轮询间隔：看一眼接口设置文件有没有改。
 const TICK: Duration = Duration::from_millis(500);
 /// 消息列表的最大宽度。
 const LIST_WIDTH: f32 = 840.;
+/// 拖着文件在页面上方时的高亮，这么久没有新的拖动事件就收掉（拖离时没有事件）。
+const DRAG_OVER: Duration = Duration::from_millis(400);
 /// 点一下就能发出去的几个例子。
 const EXAMPLES: &[&str] = &[
     "我屏幕左上角现在写了什么？",
@@ -86,6 +86,8 @@ pub struct ChatPage {
     send_requested: bool,
     /// 第几轮对话。新一轮开始后，上一轮线程迟到的事件一律丢弃。
     turn: u64,
+    /// 最近一次有文件拖过页面的时间。
+    drag_over: Option<Instant>,
 }
 
 impl ChatPage {
@@ -101,6 +103,10 @@ impl ChatPage {
                 // 回车发送，Shift+回车换行（输入框自己处理）
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send_requested = true;
+                    cx.notify();
+                }
+                // 输入框聚焦 / 失焦时外框要换边框色，跟着重画
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                     cx.notify();
                 }
             },
@@ -122,6 +128,7 @@ impl ChatPage {
             clear_input: false,
             send_requested: false,
             turn: 0,
+            drag_over: None,
         };
         cx.spawn(async move |this, cx| loop {
             Timer::after(TICK).await;
@@ -162,8 +169,9 @@ impl ChatPage {
         }
     }
 
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.with_shell(cx, |shell, cx| shell.navigate(Route::Settings, cx));
+    /// 打开设置弹窗（没配置接口时横幅上的「去设置」用）。
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_shell(cx, |shell, cx| shell.open_settings(window, cx));
     }
 
     /// 附上一段识别文字作为这一轮对话的上下文；传 `None` 取消。
@@ -329,25 +337,29 @@ impl ChatPage {
         cx.notify();
     }
 
+    /// 拖进来的文件交给能处理它们的工具页：图片去文字识别、音频去语音识别……
+    fn drop_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.drag_over = None;
+        let files = paths.paths().to_vec();
+        if !files.is_empty() {
+            self.with_shell(cx, |shell, cx| shell.open_files(files, cx));
+        }
+    }
+
     // ── 渲染 ────────────────────────────────────────────────────────────────
 
-    fn render_header_right(&self, cx: &mut Context<Self>) -> AnyElement {
-        let model = if agent_bridge::is_mock(&self.config) {
+    /// 当前用的模型名；走模拟接口时显示成「模拟接口」。
+    fn model_label(&self) -> String {
+        if agent_bridge::is_mock(&self.config) {
             "模拟接口".to_string()
         } else {
             self.config.model.clone()
-        };
+        }
+    }
+
+    fn render_header_right(&self, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .gap_2()
-            .child(Tag::secondary().child(model))
-            .child(
-                Button::new("chat-settings")
-                    .ghost()
-                    .compact()
-                    .icon(IconName::Settings)
-                    .label("接口设置")
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.open_settings(cx))),
-            )
             .child(
                 Button::new("chat-new")
                     .outline()
@@ -382,7 +394,7 @@ impl ChatPage {
                     .outline()
                     .compact()
                     .label("去设置")
-                    .on_click(cx.listener(|this, _ev, _w, cx| this.open_settings(cx))),
+                    .on_click(cx.listener(|this, _ev, window, cx| this.open_settings(window, cx))),
             )
             .into_any_element()
     }
@@ -527,8 +539,11 @@ impl ChatPage {
         }
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 底部的输入框。外层这层就是输入框本身：和页面同色的底、圆角、细边框，聚焦时边框换成主色；
+    /// 里面的文本区不带自己的边框和底色（原先灰色卡片里再套一个白框，显得又厚又灰）。
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let busy = self.busy;
         let stopping = busy && self.cancel.load(Ordering::SeqCst);
         let button: AnyElement = if busy {
@@ -549,25 +564,49 @@ impl ChatPage {
                 .on_click(cx.listener(|this, _ev, _w, _cx| this.send_requested = true))
                 .into_any_element()
         };
-        card(cx)
+        v_flex()
             .w_full()
             .gap_1()
             .p_2()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(if focused {
+                theme.primary
+            } else {
+                theme.border
+            })
+            .bg(theme.background)
+            .when(theme.shadow, |this| {
+                this.shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 0.06),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(3.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+            })
             .child(
                 div()
                     .w_full()
                     .h(px(76.))
-                    .child(Textarea::new(&self.input).size_full()),
+                    .child(Textarea::new(&self.input).appearance(false).size_full()),
             )
             .child(
                 h_flex()
                     .w_full()
                     .gap_3()
-                    .px_1p5()
+                    .px_2()
                     .pb_0p5()
                     .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(
                         "Enter 发送 · Shift+Enter 换行",
                     ))
+                    // 模型名放在发送按钮前面，一眼能看到这句话会交给谁；纯文字，不带底色
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(self.model_label()),
+                    )
                     .child(button),
             )
             .into_any_element()
@@ -591,12 +630,12 @@ impl Render for ChatPage {
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
 
-        let header = page_header(
-            "问 AI",
-            "能看屏幕，也能调用这里的每一个工具（识别、抠图、超分、语音……）",
-            self.render_header_right(cx),
-            cx,
-        );
+        // 页面顶上不放标题和说明，只留右侧的几个操作
+        let toolbar = h_flex()
+            .w_full()
+            .justify_end()
+            .child(self.render_header_right(cx));
+        let theme = cx.theme().clone();
 
         let mut list = v_flex().w_full().max_w(px(LIST_WIDTH)).mx_auto().gap_3().py_2();
         if self.entries.is_empty() {
@@ -612,7 +651,7 @@ impl Render for ChatPage {
                 list = list.child(self.render_entry(index, entry, cx));
             }
         }
-        let composer = self.render_composer(cx);
+        let composer = self.render_composer(window, cx);
 
         // 新消息到了就滚到最底下
         if std::mem::take(&mut self.follow_tail) {
@@ -620,11 +659,21 @@ impl Render for ChatPage {
                 .set_offset(point(px(0.), px(f32::NEG_INFINITY)));
         }
 
+        let dragging = self.drag_over.is_some_and(|t| t.elapsed() < DRAG_OVER);
         div()
+            .id("chat-page")
             .size_full()
             .flex()
             .flex_col()
-            .child(div().flex_none().px_5().pt_5().pb_4().child(header))
+            .when(dragging, |this| this.bg(theme.accent))
+            .on_drag_move(cx.listener(
+                |this, _ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
+                    this.drag_over = Some(Instant::now());
+                    cx.notify();
+                },
+            ))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| this.drop_files(paths, cx)))
+            .child(div().flex_none().px_5().pt_3().pb_1().child(toolbar))
             .child(
                 div()
                     .id("chat-scroll")
