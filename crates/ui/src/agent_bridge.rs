@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::{order, render_context_snapshot, PromptContext, PromptSection, SystemPrompt, ToolRegistry, TurnObserver};
+use agent::{order, render_context_snapshot, Artifact, PromptContext, PromptSection, SystemPrompt, ToolOutput, ToolRegistry, TurnObserver};
 use llm::{ChatMessage, ChatResponse, LlmClient, OpenAiCompatibleClient, ToolCall};
 use serde_json::Value;
 use smol::channel::Sender;
@@ -43,12 +43,16 @@ pub fn build_system_prompt(model: &str, backend: &str) -> SystemPrompt {
     sp.add_section(PromptSection::new(
         "agent:persona",
         order::PERSONA,
-        "Your working directory is {{cwd}}. You run on {{os}}, using the {{active_engine}} OCR engine.\n\
+         "Your working directory is {{cwd}}. You run on {{os}}, using the {{active_engine}} OCR engine.\n\
          You can SEE the user's screen through OCR and screenshots, and you can run every local \
          tool of the app (OCR, image matting, super resolution, tagging, speech recognition and \
          synthesis, ...) through the `app_*` tools. Ground every statement in what you actually \
          observed; never invent OCR text, pixel positions, or screen content. If you are unsure \
-         what is on screen, capture it or say so. Reply concisely in the same language the user used.",
+         what is on screen, capture it or say so. Reply concisely in the same language the user used.\n\
+         When the user asks you to read something aloud, recite it or say it (朗读 / 读出来 / 背 / 念), \
+         give them the text and then call `app_tts` with it: the app plays the audio for them. \
+         Images and audio produced by tools are shown to the user directly, so never paste file \
+         paths into your reply unless they ask where a file is saved.",
     ))
     .unwrap();
     sp.add_section(PromptSection::new(
@@ -187,8 +191,14 @@ pub fn run_agent(
 pub enum ChatEvent {
     /// 模型请求调用工具。
     ToolCall { name: String, detail: String },
-    /// 工具执行完了；失败时 `ok` 为 false。
-    ToolResult { name: String, ok: bool },
+    /// 工具执行完了；失败时 `ok` 为 false，被用户停掉时 `cancelled` 为 true。
+    /// 产出的图片、音频在 `artifacts` 里，界面画成卡片。
+    ToolResult {
+        name: String,
+        ok: bool,
+        cancelled: bool,
+        artifacts: Vec<Artifact>,
+    },
     /// 这一轮结束了。`answer` 是最终回复和更新后的历史；`stopped` 表示是被用户停掉的。
     Finished {
         answer: Result<(String, Vec<ChatMessage>), String>,
@@ -196,14 +206,37 @@ pub enum ChatEvent {
     },
 }
 
-/// 工具参数的摘要：压缩成一行，最多 `max` 个字。
+/// 工具参数的摘要：给人看的一行——只列取值，不带 JSON 的引号和大括号，路径只留文件名；最多 `max` 个字。
 pub fn summarize_args(args: &Value, max: usize) -> String {
-    let compact: String = args.to_string().chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.chars().count() <= max {
-        return compact;
+    let one = |value: &Value| {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Array(items) if items.iter().all(Value::is_number) => {
+                items.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            }
+            other => other.to_string(),
+        };
+        // 是个文件路径就只留文件名
+        match text.rsplit(['\\', '/']).next() {
+            Some(name) if name.len() != text.len() && name.contains('.') => name.to_string(),
+            _ => text,
+        }
+    };
+    let compact = match args {
+        Value::Object(map) => map
+            .iter()
+            .map(|(_, value)| one(value))
+            .collect::<Vec<_>>()
+            .join("，"),
+        Value::Null => String::new(),
+        Value::String(text) => text.chars().filter(|c| !c.is_whitespace()).collect(),
+        other => other.to_string().chars().filter(|c| !c.is_whitespace()).collect(),
+    };
+    let mut chars = compact.chars();
+    let mut head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        head.push('…');
     }
-    let mut head: String = compact.chars().take(max).collect();
-    head.push('…');
     head
 }
 
@@ -221,10 +254,12 @@ impl TurnObserver for UiObserver {
         });
     }
 
-    fn on_tool_result(&self, name: &str, result: &str) {
+    fn on_tool_result(&self, name: &str, output: &ToolOutput) {
         let _ = self.tx.try_send(ChatEvent::ToolResult {
             name: name.to_string(),
-            ok: !result.starts_with("error:"),
+            ok: !output.is_error(),
+            cancelled: tools::was_cancelled(&output.text),
+            artifacts: output.artifacts.clone(),
         });
     }
 
@@ -276,6 +311,8 @@ pub fn chat_turn(
 
 /// 不联网的模拟模型：第一次请求调用语音合成工具，之后把工具返回的内容复述一遍。
 /// 用来在没有接口的情况下走通「问 AI」的界面流程。
+/// 环境变量 `MIAOCR_MOCK_IMAGE` 指向一张图片时，拿到语音的结果后再对这张图调一次超分工具
+/// （验证图片卡片）；回复里带一点 Markdown（验证排版）。
 pub struct MockClient {
     calls: Mutex<u32>,
 }
@@ -286,6 +323,13 @@ impl Default for MockClient {
             calls: Mutex::new(0),
         }
     }
+}
+
+/// 调试时给模拟模型的一张图片（`MIAOCR_MOCK_IMAGE`）。
+fn mock_image() -> Option<String> {
+    std::env::var("MIAOCR_MOCK_IMAGE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
 }
 
 impl LlmClient for MockClient {
@@ -310,10 +354,26 @@ impl LlmClient for MockClient {
                     arguments: r#"{"text":"你好，这是喵Agent 的模拟回复。"}"#.into(),
                 }],
             }),
+            (2, Some(_)) if mock_image().is_some() => Ok(ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "mock-call-2".into(),
+                    name: "app_superres".into(),
+                    arguments: serde_json::json!({ "image_path": mock_image() }).to_string(),
+                }],
+            }),
             (_, Some(result)) => Ok(ChatResponse {
                 content: format!(
-                    "（模拟回复：接口地址填的是 mock://，没有连接真实模型。）\n\
-                     我调用了「语音合成」工具，它返回：\n{result}"
+                    "（模拟回复：接口地址填的是 mock://，没有连接真实模型。）\n\n\
+                     我调用了「{}」工具。\n\n\
+                     产出**已经摆在上面**，不用再去找文件。\n\n\
+                     回复里的 `行内代码` 和下面这个列表用来检查 Markdown 排版：\n\n\
+                     1. 语音卡片能放、能暂停\n2. 图片卡片点一下就打开\n\n\
+                     ```text\nmiaocr-cli tts --text \"你好\" -o out.wav\n```\n\n\
+                     它返回：\n\n> {}\n\n\
+                     以上都是模拟的内容。",
+                    mock_image().map(|_| "语音合成、图像超分").unwrap_or("语音合成"),
+                    result
                 ),
                 tool_calls: Vec::new(),
             }),
@@ -332,6 +392,9 @@ mod tests {
         assert!(rendered.contains("powered by test-model"));
         assert!(rendered.contains("Windows 原生"));
         assert!(rendered.contains("Default mode: observe"));
+        // 朗读类的请求要调语音合成；产出不要贴路径
+        assert!(rendered.contains("call `app_tts`"));
+        assert!(rendered.contains("never paste file"));
         assert!(!rendered.contains("{{"));
     }
 
@@ -416,9 +479,13 @@ mod tests {
 
     #[test]
     fn args_are_summarized() {
-        let args = serde_json::json!({ "text": "你好 世界", "path": "a.png" });
-        assert_eq!(summarize_args(&args, 80), r#"{"text":"你好世界","path":"a.png"}"#);
-        assert!(summarize_args(&args, 10).ends_with('…'));
+        let args = serde_json::json!({ "text": "你好 世界", "image_path": "C:\\shots\\a.png" });
+        assert_eq!(summarize_args(&args, 80), "你好 世界，a.png");
+        assert_eq!(summarize_args(&serde_json::json!({ "region": [0, 0, 800, 600] }), 80), "0,0,800,600");
+        assert_eq!(summarize_args(&serde_json::json!({ "speed": 1.2, "fast": true }), 80), "1.2，true");
+        assert_eq!(summarize_args(&serde_json::json!({}), 80), "");
+        assert_eq!(summarize_args(&serde_json::json!("a b"), 80), "ab");
+        assert_eq!(summarize_args(&args, 10), "你好 世界，a.pn…");
         assert_eq!(summarize_args(&args, 10).chars().count(), 11);
     }
 

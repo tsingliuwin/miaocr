@@ -1,24 +1,33 @@
 //! 首页：「问 AI」对话页，消息列表加一个输入框。
 //!
 //! 程序启动就在这一页：用户直接对话，模型去调用各个本地小模型。模型能调用工具箱里的全部工具
-//!（截屏、OCR、剪贴板，以及应用注册表里的每一个应用 `app_<id>`）。途中的工具调用逐条显示，
-//! 可以随时停。对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
+//!（截屏、OCR、剪贴板，以及应用注册表里的每一个应用 `app_<id>`——应用都通过命令行程序
+//! `miaocr-cli` 执行，和别的 agent 走同一条路径）。途中的工具调用逐条显示，可以随时停；
+//! 工具产出的语音、图片直接摆在对话里（能放、能点开看），不用自己去文件夹里找。
+//! 对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
 //! 把文件拖到这一页上，会交给能处理它的工具页（和以前首页的投放区一样）。
 
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use agent::{Artifact, ArtifactKind};
+use audio::{Pcm, Playback};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use llm::ChatMessage;
@@ -28,6 +37,7 @@ use crate::agent_bridge::{self, AgentContext, ChatEvent};
 use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
 use crate::settings::AgentConfig;
+use crate::workbench::{audio_card, file_card, image_card};
 
 /// 轮询间隔：看一眼接口设置文件有没有改。
 const TICK: Duration = Duration::from_millis(500);
@@ -35,6 +45,14 @@ const TICK: Duration = Duration::from_millis(500);
 const LIST_WIDTH: f32 = 840.;
 /// 拖着文件在页面上方时的高亮，这么久没有新的拖动事件就收掉（拖离时没有事件）。
 const DRAG_OVER: Duration = Duration::from_millis(400);
+/// 音频卡的波形分多少段。
+const WAVE_BUCKETS: usize = 160;
+/// 图片卡缩略图的最长边（像素）。卡片里显示最长 360，留一倍余量给高分屏。
+const PREVIEW_EDGE: u32 = 720;
+/// 放音的时候进度多久刷新一次。
+const PLAY_TICK: Duration = Duration::from_millis(100);
+/// 离最底下不到这么多像素，就算用户停在底部：卡片加载完把内容顶高之后可以接着跟。
+const TAIL_SLACK: f32 = 8.;
 /// 点一下就能发出去的几个例子。
 const EXAMPLES: &[&str] = &[
     "我屏幕左上角现在写了什么？",
@@ -48,6 +66,8 @@ enum ToolState {
     Running,
     Done,
     Failed,
+    /// 被用户点了「停止」：不算出错，用灰色标。
+    Stopped,
 }
 
 /// 消息列表里的一条。
@@ -59,10 +79,28 @@ enum Entry {
         name: String,
         detail: String,
         state: ToolState,
+        /// 这次调用产出的文件（图片、音频…），画在工具行下面。
+        artifacts: Vec<Artifact>,
     },
     Notice(String),
     Error(String),
 }
+
+/// 卡片要用的数据：图片的缩略图、音频的波形和采样。第一次用到时在后台解码，按文件路径缓存。
+enum Preview {
+    Image(Arc<RenderImage>),
+    Audio { pcm: Arc<Pcm>, peaks: Arc<Vec<f32>> },
+}
+
+/// 正在放的那条音频：在哪一条消息的哪个产出上，以及播放句柄（放完或者丢掉时自动停）。
+struct Playing {
+    entry: usize,
+    artifact: usize,
+    playback: Playback,
+}
+
+/// 播放出错的那类浮出通知：同一种只留一条。
+struct PlayError;
 
 pub struct ChatPage {
     shell: Option<WeakEntity<AppShell>>,
@@ -88,6 +126,14 @@ pub struct ChatPage {
     turn: u64,
     /// 最近一次有文件拖过页面的时间。
     drag_over: Option<Instant>,
+    /// 工具产出的缩略图、波形，按文件路径缓存。
+    previews: HashMap<PathBuf, Preview>,
+    /// 正在放的那条音频；同一时间只放一段。
+    playing: Option<Playing>,
+    /// 每点一次播放加一：等播放设备的那一小会儿里用户可能改了主意，用得上。
+    play_generation: u64,
+    /// 窗口句柄：播放出错时弹通知用。
+    window: Option<AnyWindowHandle>,
 }
 
 impl ChatPage {
@@ -129,6 +175,10 @@ impl ChatPage {
             send_requested: false,
             turn: 0,
             drag_over: None,
+            previews: HashMap::new(),
+            playing: None,
+            play_generation: 0,
+            window: None,
         };
         cx.spawn(async move |this, cx| loop {
             Timer::after(TICK).await;
@@ -266,19 +316,29 @@ impl ChatPage {
                         name,
                         detail,
                         state: ToolState::Running,
+                        artifacts: Vec::new(),
                     },
                 );
             }
-            ChatEvent::ToolResult { name, ok } => {
-                let state = if ok { ToolState::Done } else { ToolState::Failed };
+            ChatEvent::ToolResult { name, ok, cancelled, artifacts } => {
+                let state = match (ok, cancelled) {
+                    (true, _) => ToolState::Done,
+                    (false, true) => ToolState::Stopped,
+                    (false, false) => ToolState::Failed,
+                };
                 // 改最后一条同名的、还在跑的记录
                 for entry in self.entries.iter_mut().rev() {
-                    if let Entry::Tool { name: n, state: current, .. } = entry {
+                    if let Entry::Tool { name: n, state: current, artifacts: slot, .. } = entry {
                         if n == &name && *current == ToolState::Running {
                             *current = state;
+                            *slot = artifacts.clone();
                             break;
                         }
                     }
+                }
+                // 卡片要用的缩略图、波形先在后台解码好
+                for artifact in &artifacts {
+                    self.load_preview(artifact, cx);
                 }
             }
             ChatEvent::Finished { answer, stopped } => {
@@ -312,15 +372,23 @@ impl ChatPage {
         cx.notify();
     }
 
+    /// 列表现在是不是停在最底下（[`TAIL_SLACK`] 像素以内）。
+    fn at_tail(&self) -> bool {
+        self.scroll.offset().y + self.scroll.max_offset().y <= px(TAIL_SLACK)
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             self.cancel.store(true, Ordering::SeqCst);
+            // 正在跑的应用工具是命令行子进程：现在就能把它结束掉，不用等它自己跑完
+            tools::abort_app_tool();
             cx.notify();
         }
     }
 
     fn new_conversation(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::SeqCst);
+        tools::abort_app_tool();
         self.entries.clear();
         self.history.clear();
         self.context = None;
@@ -329,6 +397,9 @@ impl ChatPage {
         self.turn += 1;
         self.clear_input = false;
         self.send_requested = false;
+        // 上一段对话里的语音不再放
+        self.playing = None;
+        self.play_generation += 1;
         cx.notify();
     }
 
@@ -343,6 +414,208 @@ impl ChatPage {
         let files = paths.paths().to_vec();
         if !files.is_empty() {
             self.with_shell(cx, |shell, cx| shell.open_files(files, cx));
+        }
+    }
+
+    // ── 工具产出的卡片 ─────────────────────────────────────────────────────
+
+    /// 把产出的缩略图（图片）或波形（音频）在后台线程解码好，回来放进缓存。
+    fn load_preview(&mut self, artifact: &Artifact, cx: &mut Context<Self>) {
+        let path = artifact.path.clone();
+        if self.previews.contains_key(&path) {
+            return;
+        }
+        let load_path = path.clone();
+        let task = match artifact.kind {
+            ArtifactKind::Image => cx.background_spawn(async move {
+                crate::images::load_image(&load_path).ok().map(|image| {
+                    // 透明的地方垫上棋盘格：抠图的结果才看得出抠掉了哪里
+                    Preview::Image(crate::images::render_image_visible(&image, PREVIEW_EDGE))
+                })
+            }),
+            ArtifactKind::Audio => cx.background_spawn(async move {
+                audio::wav::read(&load_path).ok().map(|pcm| Preview::Audio {
+                    peaks: Arc::new(pcm.waveform(WAVE_BUCKETS)),
+                    pcm: Arc::new(pcm),
+                })
+            }),
+            // 视频、其它文件没有可预览的内容
+            ArtifactKind::Video | ArtifactKind::File => return,
+        };
+        cx.spawn(async move |this, cx| {
+            if let Some(preview) = task.await {
+                let _ = this.update(cx, |page, cx| {
+                    page.previews.insert(path, preview);
+                    // 卡片长出个子来会把后面的内容顶下去：用户还停在底部的话接着跟，往上翻了就别打扰
+                    if page.at_tail() {
+                        page.follow_tail = true;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn artifact_path(&self, entry: usize, artifact: usize) -> Option<PathBuf> {
+        match self.entries.get(entry)? {
+            Entry::Tool { artifacts, .. } => artifacts
+                .get(artifact)
+                .map(|artifact| artifact.path.clone()),
+            _ => None,
+        }
+    }
+
+    /// 用系统默认的程序打开产出文件（看图、听歌都是它）。
+    fn open_artifact(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.artifact_path(entry, artifact) {
+            cx.open_with_system(&path);
+        }
+    }
+
+    /// 点了播放 / 暂停：正在放的这条就停；否则停掉别的、放这条。
+    fn toggle_audio(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
+        let mine = self
+            .playing
+            .as_ref()
+            .is_some_and(|playing| playing.entry == entry && playing.artifact == artifact);
+        if mine {
+            self.playing = None;
+            self.play_generation += 1;
+            cx.notify();
+            return;
+        }
+        let Some(path) = self.artifact_path(entry, artifact) else {
+            return;
+        };
+        let Some(Preview::Audio { pcm, .. }) = self.previews.get(&path) else {
+            return;
+        };
+        // 句柄一丢，原来那段就停了
+        self.playing = None;
+        self.play_generation += 1;
+        let generation = self.play_generation;
+        let pcm = Arc::clone(pcm);
+        // 打开播放设备可能要等一下，放到后台去；句柄回来之前不显示成「播放中」
+        let task = cx.background_spawn(async move {
+            audio::play(&pcm, None::<Box<dyn FnOnce() + Send>>)
+        });
+        cx.spawn(async move |this, cx| {
+            let playback = match task.await {
+                Ok(playback) => playback,
+                Err(e) => {
+                    let _ = this.update(cx, |page, cx| page.toast(format!("无法播放：{e}"), cx));
+                    return;
+                }
+            };
+            // 等设备的时候用户可能停了、或者点了别的：这次启动作废（句柄一丢就停）
+            let started = this
+                .update(cx, |page, cx| {
+                    if page.play_generation != generation {
+                        return false;
+                    }
+                    page.playing = Some(Playing {
+                        entry,
+                        artifact,
+                        playback,
+                    });
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+            loop {
+                Timer::after(PLAY_TICK).await;
+                let alive = this
+                    .update(cx, |page, cx| {
+                        let alive = page
+                            .playing
+                            .as_ref()
+                            .is_some_and(|playing| playing.playback.is_playing());
+                        // 放完了就把句柄收掉
+                        if !alive {
+                            page.playing = None;
+                        }
+                        cx.notify();
+                        alive
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 一句话的提醒用浮出的通知（几秒后自动消失）。
+    fn toast(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(window) = self.window {
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(message).id::<PlayError>(), cx);
+            });
+        }
+    }
+
+    /// 一条工具产出的卡片：音频能放，图片能看，其余是文件。
+    fn render_artifact(
+        &self,
+        entry: usize,
+        n: usize,
+        artifact: &Artifact,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!("chat-art-{entry}-{n}");
+        let open = Rc::new(cx.listener(move |this, _ev, _window, cx| this.open_artifact(entry, n, cx)));
+        match artifact.kind {
+            ArtifactKind::Audio => {
+                let (peaks, seconds) = match self.previews.get(&artifact.path) {
+                    Some(Preview::Audio { pcm, peaks }) => (Some(Arc::clone(peaks)), pcm.duration()),
+                    _ => (None, artifact.seconds.unwrap_or(0.0)),
+                };
+                let mine = self
+                    .playing
+                    .as_ref()
+                    .filter(|playing| playing.entry == entry && playing.artifact == n);
+                let toggle = Rc::new(cx.listener(move |this, _ev, _window, cx| this.toggle_audio(entry, n, cx)));
+                audio_card(
+                    id,
+                    &artifact.label,
+                    seconds,
+                    peaks,
+                    mine.is_some(),
+                    mine.map(|playing| playing.playback.position()).unwrap_or(0.0),
+                    toggle,
+                    open,
+                    cx,
+                )
+            }
+            ArtifactKind::Image => {
+                let preview = match self.previews.get(&artifact.path) {
+                    Some(Preview::Image(preview)) => Some(Arc::clone(preview)),
+                    _ => None,
+                };
+                image_card(
+                    id,
+                    &artifact.label,
+                    artifact.width.unwrap_or(4),
+                    artifact.height.unwrap_or(3),
+                    preview,
+                    open,
+                    cx,
+                )
+            }
+            ArtifactKind::Video => file_card(id, &artifact.label, "视频 · 用系统的播放器打开", IconName::Film, open, cx),
+            ArtifactKind::File => {
+                let name = artifact
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| artifact.path.display().to_string());
+                file_card(id, &name, &artifact.label, IconName::File, open, cx)
+            }
         }
     }
 
@@ -476,8 +749,8 @@ impl ChatPage {
             .into_any_element()
     }
 
-    fn render_entry(&self, index: usize, entry: &Entry, cx: &App) -> AnyElement {
-        let theme = cx.theme();
+    fn render_entry(&self, index: usize, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
         let id = ("chat-entry", index as u64);
         match entry {
             Entry::User(text) => Message::new()
@@ -500,23 +773,25 @@ impl ChatPage {
                             .child("正在思考…"),
                     )
                 } else {
+                    // 回复按 Markdown 排：诗的换行、列表、代码块才显示得对
                     Bubble::new()
                         .with_variant(BubbleVariant::Outline)
-                        .child(text.clone())
+                        .child(TextView::markdown(("chat-md", index as u64), text.clone()))
                 };
                 Message::new()
                     .id(id)
                     .content(MessageContent::new().bubble(bubble))
                     .into_any_element()
             }
-            Entry::Tool { name, detail, state } => {
+            Entry::Tool { name, detail, state, artifacts } => {
                 let (icon, color, label) = match state {
                     ToolState::Running => (IconName::Wrench, theme.primary, "调用中"),
                     ToolState::Done => (IconName::CircleCheck, theme.success, "完成"),
                     ToolState::Failed => (IconName::CircleX, theme.danger, "失败"),
+                    ToolState::Stopped => (IconName::Ban, theme.muted_foreground, "已停止"),
                 };
-                h_flex()
-                    .max_w(px(560.))
+                let chip = h_flex()
+                    .max_w_full()
                     .gap_2()
                     .px_3()
                     .py_1p5()
@@ -526,9 +801,29 @@ impl ChatPage {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(Icon::new(icon).size_3p5().text_color(color))
-                    .child(div().flex_none().text_color(theme.foreground).child(name.clone()))
-                    .child(div().flex_1().min_w_0().truncate().child(detail.clone()))
+                    .child(div().flex_none().text_color(theme.foreground).child(tool_label(name)))
+                    .child(div().flex_1().min_w_0().truncate().child(match detail.trim() {
+                        "" => String::new(),
+                        detail => format!("· {detail}"),
+                    }))
                     .child(div().flex_none().text_color(color).child(label))
+                    .into_any_element();
+                if artifacts.is_empty() {
+                    return chip;
+                }
+                let cards = v_flex().w_full().gap_2().pl_3().children(
+                    artifacts
+                        .iter()
+                        .enumerate()
+                        .map(|(n, artifact)| self.render_artifact(index, n, artifact, cx)),
+                );
+                v_flex()
+                    .w_full()
+                    .max_w(px(560.))
+                    .items_start()
+                    .gap_1p5()
+                    .child(chip)
+                    .child(cards)
                     .into_any_element()
             }
             Entry::Notice(text) => div()
@@ -631,8 +926,35 @@ fn config_mtime() -> Option<SystemTime> {
     std::fs::metadata(crate::settings::data_dir().join("agent_config.json")).and_then(|m| m.modified()).ok()
 }
 
+/// 工具行上显示的名字：应用工具显示应用的中文名（「语音合成」），基础工具也换成中文；
+/// 不认识的照原样显示。
+fn tool_label(name: &str) -> String {
+    if let Some(app) = apps::all()
+        .iter()
+        .find(|app| tools::tool_name(app.meta().id) == name)
+    {
+        return app.meta().name.to_string();
+    }
+    match name {
+        "screenshot" => "截屏",
+        "ocr_read" => "屏幕识字",
+        "clipboard_read" => "读剪贴板",
+        "clipboard_write" => "写剪贴板",
+        "file_read" => "读文件",
+        "file_write" => "写文件",
+        "mouse_click" => "点击",
+        "keyboard_type" => "输入文字",
+        "scroll" => "滚动",
+        "web_fetch" => "抓取网页",
+        other => other,
+    }
+    .to_string()
+}
+
 impl Render for ChatPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 播放出错时要弹通知，得有窗口句柄
+        self.window = Some(window.window_handle());
         if std::mem::take(&mut self.send_requested) && !self.busy {
             let text = self.input.read(cx).value().trim().to_string();
             if !text.is_empty() {
@@ -688,17 +1010,39 @@ impl Render for ChatPage {
             ))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _w, cx| this.drop_files(paths, cx)))
             .child(div().flex_none().px_5().pt_3().pb_1().child(toolbar))
-            .child(
-                div()
-                    .id("chat-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .px_5()
-                    .track_scroll(&self.scroll.clone())
-                    
-                    .overflow_y_scrollbar()
-                    .child(list),
-            )
+            .child(self.render_scroller(list))
             .child(div().flex_none().px_5().pb_5().child(composer))
+    }
+}
+
+impl ChatPage {
+    /// 消息列表的滚动区域：占标题栏和输入框之间的全部高度，内容超出就滚动，右边是组件的滚动条。
+    ///
+    /// 没有用组件的 `overflow_y_scrollbar()`：它会把传进去的元素当成「被滚动的内容」，另外建一个
+    /// 滚动区域并用它自己的句柄——页面这边的 `self.scroll` 就挂错了地方，`set_offset` 滚不动它
+    /// （回复短、内容不溢出时看不出来）。这里照它的结构搭，滚动区域直接用自己的句柄。
+    fn render_scroller(&self, list: Div) -> impl IntoElement {
+        let area = div()
+            .id("chat-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_scroll(&self.scroll.clone())
+            .overflow_y_scroll()
+            // 内容按自身高度排（至少铺满），这样才会超出滚动区域、才滚得起来
+            .child(div().flex_none().min_h_full().px_5().child(list));
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(area)
+            .child(div().absolute().inset_0().child(
+                Scrollbar::new(&self.scroll)
+                    .id("chat-scrollbar")
+                    .axis(ScrollbarAxis::Vertical)
+                    .viewport_from_layout(),
+            ))
     }
 }

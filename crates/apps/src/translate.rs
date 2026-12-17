@@ -207,7 +207,7 @@ impl App for TranslateApp {
                         key: "voice".into(),
                         label: "音色".into(),
                         options: crate::tts::voice_options(),
-                        default: audio::tts::DEFAULT_VOICE.to_string(),
+                        default: crate::tts::default_voice(),
                     },
                     ParamDef::Slider {
                         key: "speed".into(),

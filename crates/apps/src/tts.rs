@@ -13,22 +13,45 @@ use crate::{
 
 pub const TTS_PACKS: &[&str] = &["tts-kokoro"];
 
+/// 默认音色的名字。「音色」参数的取值就是音色名（`zf_001` 这样），界面上、命令行上、
+/// 模型填的都是同一个名字。
+pub fn default_voice() -> String {
+    voice_name(audio::tts::DEFAULT_VOICE)
+}
+
+/// 音色名 → 模型里的说话人编号。早先的取值是编号本身，照旧认。
+pub fn voice_sid(value: &str) -> Option<i32> {
+    let value = value.trim();
+    audio::voices()
+        .iter()
+        .find(|voice| voice.name == value)
+        .map(|voice| voice.sid)
+        .or_else(|| value.parse::<i32>().ok())
+}
+
+/// 说话人编号 → 音色名；表里没有的就原样给出编号。
+pub fn voice_name(sid: i32) -> String {
+    audio::voices()
+        .iter()
+        .find(|voice| voice.sid == sid)
+        .map(|voice| voice.name.to_string())
+        .unwrap_or_else(|| sid.to_string())
+}
+
 /// 把一次合成需要的参数从应用参数里取出来。
 pub fn options_from(params: &crate::Params) -> audio::SynthesizeOptions {
     audio::SynthesizeOptions {
-        sid: param_str(params, "voice", &audio::tts::DEFAULT_VOICE.to_string())
-            .parse()
-            .unwrap_or(audio::tts::DEFAULT_VOICE),
+        sid: voice_sid(param_str(params, "voice", "")).unwrap_or(audio::tts::DEFAULT_VOICE),
         speed: param_f32(params, "speed", 1.0),
         ..audio::SynthesizeOptions::default()
     }
 }
 
-/// 「音色」参数的下拉选项：音色编号 + 界面上显示的名字。
+/// 「音色」参数的下拉选项：音色名 + 界面上显示的名字。
 pub fn voice_options() -> Vec<(String, String)> {
     audio::voices()
         .iter()
-        .map(|voice| (voice.sid.to_string(), voice.label()))
+        .map(|voice| (voice.name.to_string(), voice.label()))
         .collect()
 }
 
@@ -52,7 +75,7 @@ impl App for TtsApp {
                         key: "voice".into(),
                         label: "音色".into(),
                         options: voice_options(),
-                        default: audio::tts::DEFAULT_VOICE.to_string(),
+                        default: default_voice(),
                     },
                     ParamDef::Slider {
                         key: "speed".into(),
@@ -94,5 +117,25 @@ impl App for TtsApp {
             sample_rate,
             source: "语音合成".into(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 音色参数写音色名；早先的编号写法照旧认；没给就是默认音色。
+    #[test]
+    fn voice_param_takes_names_and_old_numbers() {
+        let named = options_from(&serde_json::from_value(serde_json::json!({ "voice": "zm_009" })).unwrap());
+        assert_eq!(named.sid, 58);
+        let numbered = options_from(&serde_json::from_value(serde_json::json!({ "voice": "3" })).unwrap());
+        assert_eq!(numbered.sid, audio::tts::DEFAULT_VOICE);
+        assert_eq!(options_from(&crate::Params::new()).sid, audio::tts::DEFAULT_VOICE);
+        assert_eq!(default_voice(), "zf_001");
+        // 下拉里的取值都是音色名，默认值也是其中之一
+        let options = voice_options();
+        assert!(options.iter().any(|(value, _)| value == &default_voice()));
+        assert!(options.iter().all(|(value, _)| voice_sid(value).is_some()));
     }
 }

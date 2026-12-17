@@ -1,6 +1,6 @@
 //! Agent 循环：组装系统提示词 → 调 LLM →（可选）执行工具 → 返回回复。
 
-use crate::{render, SystemPrompt, ToolRegistry};
+use crate::{render, SystemPrompt, ToolOutput, ToolRegistry};
 use llm::{ChatMessage, ChatRequest, LlmClient};
 use serde_json::Value;
 
@@ -11,8 +11,9 @@ pub const CANCELLED: &str = "__cancelled__";
 pub trait TurnObserver: Send + Sync {
     /// 模型请求调用一个工具，执行之前。
     fn on_tool_call(&self, _name: &str, _args: &Value) {}
-    /// 工具执行完了（失败也算，`result` 以 `error:` 开头）。
-    fn on_tool_result(&self, _name: &str, _result: &str) {}
+    /// 工具执行完了。失败也算（`output.text` 以 `error:` 开头）；产出的图片、音频
+    /// 在 `output.artifacts` 里，界面拿去画卡片。
+    fn on_tool_result(&self, _name: &str, _output: &ToolOutput) {}
     /// 返回 true 表示用户要求停止。每次调模型、每个工具执行之前都会检查。
     fn cancelled(&self) -> bool {
         false
@@ -144,11 +145,11 @@ impl<'a> Agent<'a> {
                 let args: Value =
                     serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
                 observer.on_tool_call(&tc.name, &args);
-                let result = registry
-                    .execute(&tc.name, args)
-                    .unwrap_or_else(|e| format!("error: {e}"));
-                observer.on_tool_result(&tc.name, &result);
-                history.push(ChatMessage::tool_result(tc.id.clone(), result));
+                let output = registry
+                    .execute_output(&tc.name, args)
+                    .unwrap_or_else(|e| ToolOutput::error(e));
+                observer.on_tool_result(&tc.name, &output);
+                history.push(ChatMessage::tool_result(tc.id.clone(), output.text));
             }
         }
         Err("tool loop exceeded max iterations".into())
@@ -362,6 +363,74 @@ mod tests {
         // 第一个工具照常执行并记进历史，但模型不会被再问一次
         assert!(history.iter().any(|m| m.role == "tool" && m.content == "hi"));
         assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+
+    /// 工具的产出会交给观察者；进历史的只有回给模型的文字。
+    #[test]
+    fn observer_receives_artifacts_and_history_gets_only_text() {
+        use std::sync::Mutex;
+
+        struct Recorder(Mutex<Vec<(String, ToolOutput)>>);
+        impl TurnObserver for Recorder {
+            fn on_tool_result(&self, name: &str, output: &ToolOutput) {
+                self.0.lock().unwrap().push((name.to_string(), output.clone()));
+            }
+        }
+        struct FileTool;
+        impl crate::Tool for FileTool {
+            fn name(&self) -> &str {
+                "file"
+            }
+            fn description(&self) -> &str {
+                "produces a file"
+            }
+            fn run(&self, _args: Value) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn run_output(&self, _args: Value) -> Result<ToolOutput, String> {
+                Ok(ToolOutput {
+                    text: "已生成音频".into(),
+                    artifacts: vec![crate::Artifact {
+                        kind: crate::ArtifactKind::Audio,
+                        path: std::path::PathBuf::from("out.wav"),
+                        label: "音频 · 1.5 秒".into(),
+                        ..crate::Artifact::default()
+                    }],
+                })
+            }
+        }
+        let mut sp = SystemPrompt::new();
+        sp.add_section(PromptSection::new("agent:identity", -100, "You are Mia."))
+            .unwrap();
+        let client = ScriptedClient::new(vec![
+            ChatResponse {
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "file".into(),
+                    arguments: "{}".into(),
+                }],
+            },
+            ChatResponse {
+                content: "done".into(),
+                tool_calls: Vec::new(),
+            },
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(FileTool));
+        let agent = Agent::new(sp, &client);
+        let observer = Recorder(Mutex::new(Vec::new()));
+        let mut history = Vec::new();
+        agent
+            .run_turn_observed(&mut history, "make one", "test-model", &registry, None, &observer)
+            .unwrap();
+        let seen = observer.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "file");
+        assert_eq!(seen[0].1.artifacts.len(), 1);
+        // 历史里的工具消息只有文字，不带产出的路径之类
+        let tool_message = history.iter().find(|m| m.role == "tool").unwrap();
+        assert_eq!(tool_message.content, "已生成音频");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 #        powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild -SkipAudioEngine
 #
 # 产物在 dist\ 里：散装的主程序（解压即用）加两个 zip
-# - miaocr-<版本>-win-x64.zip：完整包（主程序 + DirectML.dll + audio-engine\）
+# - miaocr-<版本>-win-x64.zip：完整包（主程序 + 命令行 miaocr-cli.exe + DirectML.dll + audio-engine\）
 # - miaocr-audio-engine-<sherpa-onnx 版本>-win-x64.zip：只有音频引擎，给「模型管理」按需下载，
 #   文件名要和 crates/modelhub/src/catalog.rs 里 engine-audio 的下载地址一致
 # 发版工作流也是调这个脚本（带 -SkipBuild，构建那步工作流自己做）。
@@ -62,6 +62,12 @@ function Get-CrateVersion([string]$Manifest, [string]$Pattern) {
     return $Matches[1]
 }
 $appVersion = Get-CrateVersion "crates\ui\Cargo.toml" '(?m)^version\s*=\s*"([^"]+)"'
+# 命令行程序有自己的版本号：发新版时两处一起改，这里核对一下，别带着不一致的版本发出去
+$cliVersion = Get-CrateVersion "crates\cli\Cargo.toml" '(?m)^version\s*=\s*"([^"]+)"'
+if ($cliVersion -ne $appVersion) {
+    Write-Host "主程序版本（$appVersion）和命令行程序版本（$cliVersion）不一致：crates\ui\Cargo.toml 和 crates\cli\Cargo.toml 要一起改" -ForegroundColor Red
+    exit 1
+}
 $sherpaVersion = Get-CrateVersion "crates\audio-engine\Cargo.toml" 'sherpa-onnx\s*=\s*\{[^}]*version\s*=\s*"=\s*([0-9.]+)"'
 
 Write-Host "========================================" -ForegroundColor Cyan
@@ -77,7 +83,7 @@ Write-Host "[1/5] Building release..." -ForegroundColor Yellow
 if ($SkipBuild) {
     Write-Host "  skipped (-SkipBuild)，直接打包 $ReleaseDir 里现成的产物" -ForegroundColor DarkGray
 } else {
-    cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && $callVcvars cargo build --release -p miaocr-ui --offline"
+    cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && $callVcvars cargo build --release -p miaocr-ui -p miaocr-cli --offline"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  Build FAILED!" -ForegroundColor Red
         exit 1
@@ -87,7 +93,7 @@ if ($SkipBuild) {
 # 沙箱构建会把产物打成 Low 完整性标签（运行时写文件全 access denied），
 # 打包前提回 Medium —— 发布产物绝不能带 Low 标出去。
 # dist 里的成品是复制出来的新文件，会再继承一次 Low 标签，所以复制之后还要再做一次。
-foreach ($name in @("miaocr.exe", "miaocr-audio-engine.exe")) {
+foreach ($name in @("miaocr.exe", "miaocr-cli.exe", "miaocr-audio-engine.exe")) {
     $built = Join-Path $ReleaseDir $name
     if (Test-Path $built) { icacls $built /setintegritylevel medium | Out-Null }
 }
@@ -126,8 +132,18 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 Copy-Item $exe $DistPath
-$exeSize = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+$exeSize = [math]::Round((Get-Item $exe).Length / 1 MB, 2)
 Write-Host "  miaocr.exe - $exeSize MB" -ForegroundColor Green
+
+# 命令行程序：问 AI 里的工具靠它执行（按同目录找），别的 agent 也用它。必须和主程序放在一起。
+$cli = Join-Path $ReleaseDir "miaocr-cli.exe"
+if (-not (Test-Path $cli)) {
+    Write-Host "  ERROR: target\release\miaocr-cli.exe not found!" -ForegroundColor Red
+    exit 1
+}
+Copy-Item $cli $DistPath
+$cliSize = [math]::Round((Get-Item $cli).Length / 1 MB, 2)
+Write-Host "  miaocr-cli.exe - $cliSize MB" -ForegroundColor Green
 
 # MNN.dll: only needed when using prebuilt MNN (not build-from-source)
 $mnnDll = Join-Path $ReleaseDir "MNN.dll"
@@ -190,7 +206,7 @@ Get-ChildItem $DistPath -Recurse -File | ForEach-Object {
     icacls $_.FullName /setintegritylevel medium | Out-Null
 }
 
-$appItems = @((Join-Path $DistPath "miaocr.exe"))
+$appItems = @((Join-Path $DistPath "miaocr.exe"), (Join-Path $DistPath "miaocr-cli.exe"))
 foreach ($optional in @("MNN.dll", "DirectML.dll")) {
     $candidate = Join-Path $DistPath $optional
     if (Test-Path $candidate) { $appItems += $candidate }

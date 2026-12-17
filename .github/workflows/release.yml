@@ -10,7 +10,7 @@
 # - Cargo.lock 已入库，依赖版本可复现。
 #
 # 产物都由 scripts/package.ps1 打，和本地打包走同一条路径：
-# - miaocr-<版本>-win-x64.zip：主程序 + DirectML.dll + audio-engine\，解压即用
+# - miaocr-<版本>-win-x64.zip：主程序 + 命令行 miaocr-cli.exe + DirectML.dll + audio-engine\，解压即用
 # - miaocr-audio-engine-<sherpa-onnx 版本>-win-x64.zip：只有音频引擎，给程序里的
 #   「模型管理」按需下载用（下载地址登记在 crates/modelhub/src/catalog.rs 的 engine-audio）
 #
@@ -43,7 +43,8 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: 构建 release
-        run: cargo build --release --locked -p miaocr-ui
+        # 命令行程序（miaocr-cli）和主程序一起发：问 AI 里的工具靠它执行
+        run: cargo build --release --locked -p miaocr-ui -p miaocr-cli
 
       - name: 打包（构建音频引擎、复制文件、打 zip）
         shell: pwsh

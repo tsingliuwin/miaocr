@@ -123,6 +123,7 @@ fn main() {
             }
             let start_files = files.clone();
             let open_settings = open_settings_at_start(&args);
+            let ask = ask_at_start(&args);
 
             gpui_kit::init(cx);
             // 组件自带的文字（下拉的「请选择」、设置导航里的搜索框等）用中文
@@ -174,10 +175,18 @@ fn main() {
                     // `--settings` / `--page settings`：启动后直接打开设置弹窗。
                     // 弹窗挂在窗口的组件根节点上，那个节点要等 open_window 的这个闭包返回后才建好，
                     // 所以推迟到这次更新结束后再开。
-                    if open_settings {
+                    let ask = ask.clone();
+                    if open_settings || ask.is_some() {
                         let shell = shell.clone();
                         window.defer(cx, move |window, cx| {
-                            shell.update(cx, |shell, cx| shell.open_settings(window, cx));
+                            shell.update(cx, |shell, cx| {
+                                if open_settings {
+                                    shell.open_settings(window, cx);
+                                }
+                                if let Some(text) = ask {
+                                    shell.ask_and_send(text, cx);
+                                }
+                            });
                         });
                     }
                     // 启动时带上的文件（拖到 exe 上、或命令行传入）直接交给对应的页面。
@@ -232,6 +241,15 @@ fn start_route(args: &[String]) -> Route {
             }
         },
     }
+}
+
+/// `--ask <问题>`（调试用）：启动后直接去首页把这句话发出去。
+fn ask_at_start(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--ask")
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+        .filter(|text| !text.is_empty())
 }
 
 /// `--settings` 或 `--page settings`：启动后直接打开设置弹窗。

@@ -230,6 +230,16 @@ pub(crate) fn engine_banner(unique: &str, cx: &App) -> Option<AnyElement> {
 /// 波形：`peaks` 是每个竖条的峰值（0 到 1）。`played` 是已经播过的比例（0 到 1），
 /// 这部分竖条用主题色，其余用灰色。
 pub(crate) fn waveform(peaks: Arc<Vec<f32>>, played: Option<f32>, cx: &App) -> AnyElement {
+    waveform_with_height(peaks, played, px(56.), cx)
+}
+
+/// 同 [`waveform`]，高度自己定（对话里的音频卡用矮一点的）。
+pub(crate) fn waveform_with_height(
+    peaks: Arc<Vec<f32>>,
+    played: Option<f32>,
+    height: Pixels,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme().clone();
     canvas(
         |_, _, _| (),
@@ -266,7 +276,7 @@ pub(crate) fn waveform(peaks: Arc<Vec<f32>>, played: Option<f32>, cx: &App) -> A
         },
     )
     .w_full()
-    .h(px(56.))
+    .h(height)
     .into_any_element()
 }
 

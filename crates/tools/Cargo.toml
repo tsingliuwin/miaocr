@@ -5,13 +5,14 @@ edition = "2021"
 
 [dependencies]
 agent = { path = "../agent" }
-# 把应用注册表里的每个应用包装成模型可调用的工具
+# 工具的参数说明取自应用的元数据
 apps = { path = "../apps" }
 arboard = "3"
-# 应用工具的音频输入要解码文件
-audio = { path = "../audio" }
 enigo = "0.5"
 image = "0.25"
+# 应用工具不在本进程里跑模型：去调命令行程序 miaocr-cli
+# （库这一半负责拼参数、起子进程、读结果，和命令行程序本身是同一份定义）
+miaocr-cli = { path = "../cli" }
 screenshots = "0.8"
 serde_json = "1.0"
 vision = { path = "../vision" }

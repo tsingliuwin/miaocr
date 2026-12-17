@@ -1,5 +1,5 @@
 //! 工作台页面共用的小部件：页头、卡片、输入按钮条、拖放目标、线程数步进器、另存为。
-//! 音频页面用的小部件在 `audio` 里。
+//! 音频页面用的小部件在 `audio` 里；对话里展示工具产出（音频、图片、文件）的卡片在 `media` 里。
 
 use std::path::PathBuf;
 
@@ -16,11 +16,13 @@ use crate::logging::tlog;
 use crate::settings::AppSettings;
 
 mod audio;
+mod media;
 
 pub(crate) use audio::{
     engine_banner, format_duration, labeled_row, level_meter, packs_banner, select_control,
     status_chips, track_file_drops, waveform, FileDrop, ParamPick,
 };
+pub(crate) use media::{audio_card, file_card, image_card};
 
 /// 页面顶部的标题行：左边是标题和说明，右边放这个页面的主要操作。
 ///

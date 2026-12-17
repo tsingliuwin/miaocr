@@ -9,6 +9,7 @@ members = [
     "crates/infer",
     "crates/apps",
     "crates/audio",
+    "crates/cli",
 ]
 resolver = "2"
 

@@ -255,6 +255,20 @@ impl AppMeta {
     pub fn accepts(&self, kind: InputKind) -> bool {
         self.input_kinds.contains(&kind)
     }
+
+    /// 能不能当成一次性的调用来跑：要持续听麦克风的（实时字幕）不行。
+    /// 命令行的子命令和问 AI 的 `app_<id>` 工具都按它筛。
+    pub fn one_shot(&self) -> bool {
+        !self.input_kinds.contains(&InputKind::Microphone)
+    }
+}
+
+/// 下拉参数的取值可能带着显示名（「取值（显示名）」：工具说明和 `--help` 里是这么写的），只留取值。
+pub fn clean_select(value: &str) -> &str {
+    match value.find('（') {
+        Some(at) => value[..at].trim(),
+        None => value.trim(),
+    }
 }
 
 /// 一次运行的参数取值。
@@ -330,6 +344,12 @@ mod tests {
         assert_eq!(schema["properties"]["engine"]["enum"][0], json!("a（甲）"));
         assert_eq!(schema["properties"]["scale"]["minimum"], json!(1.0));
         assert_eq!(schema["properties"]["fast"]["type"], json!("boolean"));
+    }
+
+    #[test]
+    fn select_values_lose_the_display_name() {
+        assert_eq!(clean_select("isnet（通用，推荐）"), "isnet");
+        assert_eq!(clean_select(" transparent "), "transparent");
     }
 
     #[test]

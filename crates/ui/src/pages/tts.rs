@@ -503,7 +503,7 @@ impl TtsPage {
 
     fn render_left(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let default_voice = audio::tts::DEFAULT_VOICE.to_string();
+        let default_voice = apps::tts::default_voice();
         let voice_row = select_control::<TtsPage>(
             "tts",
             "voice",

@@ -1,0 +1,46 @@
+[package]
+name = "miaocr-cli"
+# 发新版时和 crates/ui/Cargo.toml 里的主程序版本一起改（package.ps1 会核对两边一致）
+version = "1.2.0"
+edition = "2021"
+
+[lib]
+# 库这一半给问 AI 的工具用（crates/tools 依赖它）：拼参数、起子进程、读结果，
+# 和命令行程序本身是同一份定义
+name = "miaocr_cli"
+path = "src/lib.rs"
+
+[[bin]]
+# 喵Agent 所有本地模型能力的命令行入口，给人和 agent 用。
+# 要和 miaocr.exe 放在同一个目录：问 AI 的工具按这个位置找它
+name = "miaocr-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+apps = { path = "../apps" }
+audio = { path = "../audio" }
+# 只用 builder 写法，不开 derive。Cargo.lock 里本来就有它（oar-ocr 带进来的），
+# 这里的特性都是纯开关、不带新依赖，离线构建不用取新包
+clap = { version = "4.6", default-features = false, features = [
+    "std",
+    "string",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
+image = "0.25"
+infer = { path = "../infer" }
+modelhub = { path = "../modelhub" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+vision = { path = "../vision" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 控制台代码页设成 UTF-8；中止时结束子进程
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

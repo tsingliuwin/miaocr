@@ -1,16 +1,19 @@
 //! Agent 工具箱：把「眼睛」（vision）能力包装成模型可调用的工具，
 //! 再把应用注册表里的每个应用也登记成工具（`app_<id>`，见 `app_tools`）。
+//! 应用工具的执行走命令行程序 `miaocr-cli`，和别的 agent 共用一条路径。
 
 use std::sync::{Arc, Mutex};
 
-use agent::{Tool, ToolRegistry};
+use agent::{Artifact, ArtifactKind, Tool, ToolOutput, ToolRegistry};
 use enigo::{Keyboard, Mouse};
 use serde_json::Value;
 use vision::BackendType;
 
 mod app_tools;
 
-pub use app_tools::{is_tool_app, register_app_tools, set_output_dir, tool_name};
+pub use app_tools::{
+    abort_app_tool, is_tool_app, register_app_tools, set_output_dir, tool_name, was_cancelled,
+};
 pub use app_tools::AppToolAdapter;
 
 /// 当前 OCR 引擎。UI 在启动和切换引擎时写入，`ocr_read` 在模型未显式
@@ -134,7 +137,7 @@ impl Tool for ClipboardWriteTool {
     }
 }
 
-/// 截取屏幕保存为临时 PNG，返回路径与尺寸。
+/// 截取屏幕保存为临时 PNG，返回路径与尺寸；这张图也作为产物交给界面展示。
 pub struct ScreenshotTool;
 
 impl Tool for ScreenshotTool {
@@ -142,9 +145,12 @@ impl Tool for ScreenshotTool {
         "screenshot"
     }
     fn description(&self) -> &str {
-        "Capture the primary screen to a temp PNG and return the path and size."
+        "Capture the primary screen to a temp PNG and return the path and size. The screenshot is shown to the user directly."
     }
     fn run(&self, _args: Value) -> Result<String, String> {
+        self.run_output(_args).map(|output| output.text)
+    }
+    fn run_output(&self, _args: Value) -> Result<ToolOutput, String> {
         let screen = screenshots::Screen::all()
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -164,7 +170,17 @@ impl Tool for ScreenshotTool {
             .map_err(|e| e.to_string())?;
         let path = std::env::temp_dir().join(format!("miaocr_shot_{}.png", std::process::id()));
         std::fs::write(&path, png).map_err(|e| e.to_string())?;
-        Ok(format!("已截图保存: {} ({}x{})", path.display(), w, h))
+        Ok(ToolOutput {
+            text: format!("已截图保存: {} ({}x{})", path.display(), w, h),
+            artifacts: vec![Artifact {
+                kind: ArtifactKind::Image,
+                path,
+                label: format!("截图 · {w}×{h}"),
+                width: Some(w),
+                height: Some(h),
+                ..Artifact::default()
+            }],
+        })
     }
 }
 

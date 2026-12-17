@@ -694,7 +694,7 @@ impl TranslatePage {
                 "voice",
                 "音色",
                 &apps::tts::voice_options(),
-                apps::param_str(&self.params, "voice", &audio::tts::DEFAULT_VOICE.to_string()),
+                apps::param_str(&self.params, "voice", &apps::tts::default_voice()),
                 cx,
             );
             let speed_value = apps::param_f32(&self.params, "speed", 1.0);

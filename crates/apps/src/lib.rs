@@ -30,8 +30,8 @@ pub use io::{
     FnProgress, NoProgress, Output, Progress,
 };
 pub use meta::{
-    param_bool, param_f32, param_str, AppId, AppMeta, Category, Executor, InputKind, OutputKind,
-    ParamDef, ParamSchema, Params,
+    clean_select, param_bool, param_f32, param_str, AppId, AppMeta, Category, Executor, InputKind,
+    OutputKind, ParamDef, ParamSchema, Params,
 };
 pub use translate::{llm_config, set_llm_config, LlmConfig};
 

@@ -5316,6 +5316,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "miaocr-cli"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "apps",
+ "audio",
+ "clap",
+ "image 0.25.10",
+ "infer",
+ "modelhub",
+ "serde",
+ "serde_json",
+ "vision",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "miaocr-ui"
 version = "1.2.0"
 dependencies = [
@@ -9108,9 +9125,9 @@ dependencies = [
  "agent",
  "apps",
  "arboard",
- "audio",
  "enigo",
  "image 0.25.10",
+ "miaocr-cli",
  "screenshots",
  "serde_json",
  "vision",

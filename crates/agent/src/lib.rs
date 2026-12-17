@@ -7,7 +7,7 @@ pub mod agent_loop;
 pub mod tool;
 
 pub use agent_loop::{Agent, TurnObserver, CANCELLED};
-pub use tool::{Tool, ToolRegistry};
+pub use tool::{Artifact, ArtifactKind, Tool, ToolOutput, ToolRegistry};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

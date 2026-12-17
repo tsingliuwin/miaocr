@@ -319,6 +319,12 @@ impl AppShell {
         self.navigate(Route::Home, cx);
     }
 
+    /// 调试用（启动参数 `--ask`）：去首页，把这句话直接发出去。
+    pub(crate) fn ask_and_send(&mut self, text: String, cx: &mut Context<Self>) {
+        self.navigate(Route::Home, cx);
+        self.chat.update(cx, |page, cx| page.submit(text, cx));
+    }
+
     /// 托盘和快捷键那边的动作；快捷键设置变了就重新注册。
     fn pump_tray(&mut self, cx: &mut Context<Self>) {
         for action in tray::take_actions() {
