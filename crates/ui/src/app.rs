@@ -1,4 +1,4 @@
-//! 工作台根视图：标题栏 + 侧栏导航 + 当前路由的页面 + 状态条。
+//! 工作台根视图：标题栏 + 侧栏导航（通到窗口底，底部是品牌区）+ 当前路由的页面。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -6,16 +6,16 @@ use std::sync::mpsc::Sender;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::progress::Progress;
-use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenuItem, SidebarToggleButton};
-use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarGroup, SidebarItem, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
+};
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
-use gpui_kit::component::{Icon, TitleBar};
+use gpui_kit::component::{Collapsible, Icon, TitleBar, WindowExt as _};
 use gpui_kit::*;
 use smol::Timer;
 
 use apps::{AppId, Category};
-use modelhub::{PackCategory, PackStatus};
 
 use crate::icons::icon_for;
 use crate::logging::tlog;
@@ -54,6 +54,44 @@ pub enum Route {
     Models,
 }
 
+/// 侧栏里的一块：带标题的分组，或者不带标题的菜单。
+/// `Sidebar` 要求所有子项是同一种类型，而首页要单独成一个菜单（不套分组，免得上头空出一行标题），所以包一层。
+#[derive(Clone)]
+enum SidebarBlock {
+    Group(SidebarGroup<SidebarMenuItem>),
+    Menu(SidebarMenu),
+}
+
+impl Collapsible for SidebarBlock {
+    fn is_collapsed(&self) -> bool {
+        match self {
+            Self::Group(group) => group.is_collapsed(),
+            Self::Menu(menu) => menu.is_collapsed(),
+        }
+    }
+
+    fn collapsed(self, collapsed: bool) -> Self {
+        match self {
+            Self::Group(group) => Self::Group(group.collapsed(collapsed)),
+            Self::Menu(menu) => Self::Menu(menu.collapsed(collapsed)),
+        }
+    }
+}
+
+impl SidebarItem for SidebarBlock {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        match self {
+            Self::Group(group) => group.render(id, window, cx).into_any_element(),
+            Self::Menu(menu) => menu.render(id, window, cx).into_any_element(),
+        }
+    }
+}
+
 pub struct AppShell {
     pub(crate) settings: Entity<AppSettings>,
     route: Route,
@@ -77,8 +115,6 @@ pub struct AppShell {
     popup_focus: bool,
     /// 已经交给托盘线程的快捷键；设置变了才重新注册。
     hotkey_applied: Option<Hotkey>,
-    /// 状态条右侧临时显示的一句话（快捷键注册失败之类）。
-    notice: Option<(String, std::time::Instant)>,
 }
 
 /// 按设置切换主题。
@@ -140,7 +176,6 @@ impl AppShell {
             window: window.window_handle(),
             popup_focus,
             hotkey_applied: None,
-            notice: None,
         };
         let weak = cx.entity().downgrade();
         shell.ocr.update(cx, |page, _| page.attach_shell(weak.clone()));
@@ -179,10 +214,6 @@ impl AppShell {
             sync_external_config();
         }
         self.pump_tray(cx);
-        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(8)) {
-            self.notice = None;
-            cx.notify();
-        }
         let version = modelhub::version();
         if version == self.hub_version {
             return;
@@ -304,7 +335,7 @@ impl AppShell {
                 }
                 TrayAction::HotkeyError(message) => {
                     tlog(&format!("tray: {message}"));
-                    self.notice = Some((message, std::time::Instant::now()));
+                    self.toast_error(message, cx);
                 }
             }
         }
@@ -395,13 +426,15 @@ impl AppShell {
         cx.notify();
     }
 
-    fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.settings.read(cx).theme() {
-            ThemeSetting::System => ThemeSetting::Light,
-            ThemeSetting::Light => ThemeSetting::Dark,
-            ThemeSetting::Dark => ThemeSetting::System,
+    /// 标题栏的主题按钮只在深色 / 浅色之间切换；「跟随系统」只在设置里选。
+    /// 当前是「跟随系统」时，按实际显示的颜色决定切到哪一个。
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if cx.theme().is_dark() {
+            ThemeSetting::Light
+        } else {
+            ThemeSetting::Dark
         };
-        tlog(&format!("cycle_theme: {}", next.label()));
+        tlog(&format!("toggle_theme: {}", next.label()));
         apply_theme(next, window, cx);
         self.settings.update(cx, |s, _| {
             s.set_theme(next);
@@ -415,8 +448,9 @@ impl AppShell {
     fn render_title_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
+        let chrome = chrome_bg(cx);
 
+        // 左边只放折叠按钮和产品名：当前在哪一页，侧栏的高亮和页面自己的页头已经说明了
         let left = h_flex()
             .gap_2()
             .child(titlebar_clickable(
@@ -428,18 +462,13 @@ impl AppShell {
                         move |_ev, _w, cx| e.update(cx, |s, cx| s.toggle_sidebar(cx))
                     }),
             ))
-            .child(div().text_sm().text_color(fg).child("喵Agent"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(self.page_subtitle()),
-            );
+            .child(div().text_sm().text_color(fg).child("喵Agent"));
 
-        let theme_icon = match self.settings.read(cx).theme() {
-            ThemeSetting::System => IconName::Contrast,
-            ThemeSetting::Light => IconName::Sun,
-            ThemeSetting::Dark => IconName::Moon,
+        // 图标表示现在的明暗：深色时是月亮，点了切到浅色
+        let theme_icon = if cx.theme().is_dark() {
+            IconName::Moon
+        } else {
+            IconName::Sun
         };
         let pin_icon = if self.topmost {
             IconName::PinOff
@@ -469,10 +498,10 @@ impl AppShell {
                         .ghost()
                         .compact()
                         .icon(theme_icon)
-                        .tooltip("切换主题：跟随系统 / 浅色 / 深色")
+                        .tooltip("切换深色 / 浅色")
                         .on_click({
                             let e = entity.clone();
-                            move |_ev, window, cx| e.update(cx, |s, cx| s.cycle_theme(window, cx))
+                            move |_ev, window, cx| e.update(cx, |s, cx| s.toggle_theme(window, cx))
                         }),
                 )
                 .child(
@@ -494,17 +523,11 @@ impl AppShell {
                 ),
         );
 
-        TitleBar::new().child(left).child(right)
-    }
-
-    fn page_subtitle(&self) -> String {
-        match &self.route {
-            Route::Home => "本地小模型工具箱".to_string(),
-            Route::Tool(id) => apps::get(id)
-                .map(|a| a.meta().name.to_string())
-                .unwrap_or_default(),
-            Route::Models => "模型下载与管理".to_string(),
-        }
+        TitleBar::new()
+            .border_b_0()
+            .bg(chrome)
+            .child(left)
+            .child(right)
     }
 
     fn nav_item(
@@ -519,28 +542,41 @@ impl AppShell {
         SidebarMenuItem::new(label)
             .id(id)
             .icon(Icon::new(icon))
+            // 组件只在展开时把导航项限定成 28 像素高，折叠后是由内边距撑开的 30 像素；
+            // 两种状态统一成 28，切换时图标不会忽大忽小
+            .h_7()
             .active(self.route == route)
             .on_click(move |_ev, _w, cx| {
                 entity.update(cx, |shell, cx| shell.navigate(route.clone(), cx));
             })
     }
 
-    /// 侧栏只放导航：品牌在标题栏，运行时信息在状态条，这里不再重复。
+    /// 侧栏放导航，底部留一条品牌区（现在只有版本号）。
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.sidebar_collapsed;
 
         let mut sidebar = Sidebar::new("main-sidebar")
             .collapsible(true)
             .collapsed(collapsed)
-            .w(px(224.))
-            // 首页就是对话页：启动后直接跟模型聊，让它去调用各个工具
-            .child(SidebarGroup::new("").child(self.nav_item(
-                "home",
-                "首页",
-                IconName::House,
-                Route::Home,
-                cx,
-            )));
+            .border_r_0()
+            .bg(chrome_bg(cx))
+            .w(px(180.));
+        // 首页就是对话页：启动后直接跟模型聊，让它去调用各个工具。
+        // 它单独放一个菜单、不套分组：分组即使没有标题也会占一行 32 像素，首页上方会空出一大块。
+        let mut home = SidebarMenu::new().child(self.nav_item(
+            "home",
+            "首页",
+            IconName::House,
+            Route::Home,
+            cx,
+        ));
+        // 折叠后组件会给侧栏内容多留 8 像素上边距（写死在组件里，改不了）；展开时在首页这个菜单上
+        // 补同样的量，首页那一项在两种状态下位置一致。（侧栏自身的 padding 会被组件在渲染时清掉，
+        // 所以只能加在菜单上。）
+        if !collapsed {
+            home = home.pt_2();
+        }
+        sidebar = sidebar.child(SidebarBlock::Menu(home));
         for category in [Category::Vision, Category::Audio, Category::Composite] {
             let items: Vec<SidebarMenuItem> = apps::by_category(category)
                 .into_iter()
@@ -556,15 +592,29 @@ impl AppShell {
                 })
                 .collect();
             if !items.is_empty() {
-                sidebar = sidebar.child(SidebarGroup::new(category.label()).children(items));
+                sidebar = sidebar.child(SidebarBlock::Group(
+                    SidebarGroup::new(category.label()).children(items),
+                ));
             }
         }
 
-        sidebar
-            .child(
-                SidebarGroup::new("管理")
+        let mut sidebar = sidebar.child(SidebarBlock::Group(
+            SidebarGroup::new("管理")
                 .child(self.nav_item("models", "模型管理", IconName::Package, Route::Models, cx)),
-        )
+        ));
+        // 底部的品牌区：现在只放版本号。折叠后侧栏只有 48 像素宽，放不下，就不显示这一区
+        if !collapsed {
+            let muted = cx.theme().muted_foreground;
+            sidebar = sidebar.footer(
+                // 左边距和导航项的图标对齐
+                div()
+                    .pl_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            );
+        }
+        sidebar
     }
 
     fn render_route(&self) -> AnyElement {
@@ -585,91 +635,12 @@ impl AppShell {
         }
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let hover_bg = theme.accent;
-        let entity = cx.entity();
-
-        let snapshots = modelhub::snapshots();
-        let mut left = h_flex().gap_2();
-        for (idx, category) in modelhub::categories().into_iter().enumerate() {
-            let packs: Vec<_> = snapshots
-                .iter()
-                .filter(|s| s.pack.category == category)
-                .collect();
-            // 音频引擎开发时就在 exe 旁边、发布时随包带着，不以模型中心的记录为准
-            let (label, color) = if category == PackCategory::Engine && audio::engine_available() {
-                (category.label().to_string(), theme.success)
-            } else {
-                category_summary(category, &packs, cx)
-            };
-            let chip = h_flex()
-                .gap_1p5()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .cursor_pointer()
-                .id(("status-category", idx))
-                .child(div().size(px(7.)).rounded_full().bg(color))
-                .child(div().child(label));
-            let chip = chip.hover(|s| s.bg(hover_bg)).on_click({
-                let e = entity.clone();
-                move |_ev, _w, cx| e.update(cx, |shell, cx| shell.navigate(Route::Models, cx))
-            });
-            left = left.child(chip);
-        }
-
-        let downloading = snapshots.iter().find_map(|s| match &s.status {
-            PackStatus::Downloading {
-                done,
-                total,
-                speed_bps,
-                file,
-                ..
-            } => Some((*done, *total, *speed_bps, file.clone())),
-            _ => None,
+    /// 快捷键注册失败这类一句话的提醒，用浮出的通知显示（几秒后自动消失），
+    /// 不占状态条。同一种通知只留一条，新的替换旧的；主窗口不在了就只留日志。
+    fn toast_error(&mut self, message: String, cx: &mut Context<Self>) {
+        let _ = self.window.update(cx, |_, window, cx| {
+            window.push_notification(Notification::error(message).id::<HotkeyNotice>(), cx);
         });
-        if let Some((done, total, speed_bps, file)) = downloading {
-            let bar = Progress::new("status-download")
-                .value(if total > 0 {
-                    done as f32 / total as f32
-                } else {
-                    0.0
-                })
-                .w(px(90.));
-            left = left.child(
-                h_flex()
-                    .gap_2()
-                    .child(bar)
-                    .child(div().text_xs().child(format!(
-                        "{} · {}/s",
-                        short_file(&file),
-                        modelhub::format_bytes(speed_bps)
-                    ))),
-            );
-        }
-
-        let mut right = h_flex().gap_3();
-        if let Some((message, _)) = &self.notice {
-            right = right
-                .child(div().text_xs().text_color(theme.danger).child(message.clone()));
-        }
-        let right = right
-            .child(format!(
-                "{} · {} 线程",
-                match infer::device() {
-                    infer::Device::Gpu => "GPU",
-                    _ => "CPU",
-                },
-                infer::threads()
-            ))
-            .child(format!(
-                "已加载 {}",
-                modelhub::format_bytes(infer::SessionCache::global().loaded_bytes())
-            ))
-            .child(concat!("v", env!("CARGO_PKG_VERSION")));
-
-        StatusBar::new().left(left).right(right)
     }
 }
 
@@ -704,10 +675,10 @@ impl Render for AppShell {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    // 侧栏从标题栏下面一直通到窗口底；内容区下面不再有状态条
                     .child(self.render_sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(self.render_route())),
             )
-            .child(self.render_status_bar(cx))
     }
 }
 
@@ -736,6 +707,15 @@ fn sync_external_config() {
     tools::set_output_dir(crate::settings::AppSettings::load().output_dir());
 }
 
+/// 标题栏和侧栏共用的底色：比内容区深一档，靠它和内容区分隔（这两处不画边框线）。
+pub(crate) fn chrome_bg(cx: &App) -> Hsla {
+    if cx.theme().is_dark() {
+        hsla(0., 0., 0.09, 1.)
+    } else {
+        hsla(0., 0., 0.961, 1.)
+    }
+}
+
 /// 横向弹性容器。
 pub(crate) fn h_flex() -> Div {
     div().flex().flex_row().items_center()
@@ -754,46 +734,5 @@ fn route_label(route: &Route) -> &'static str {
     }
 }
 
-fn short_file(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// 一个类别下所有模型包的汇总状态：显示文字与状态点颜色。
-fn category_summary(
-    category: PackCategory,
-    packs: &[&modelhub::PackSnapshot],
-    cx: &App,
-) -> (String, Hsla) {
-    let theme = cx.theme();
-    let label = category.label();
-    if packs.is_empty() {
-        return (label.to_string(), theme.muted_foreground);
-    }
-    if packs.iter().all(|p| p.status.is_ready()) {
-        return (label.to_string(), theme.success);
-    }
-    if let Some((done, total)) = packs.iter().find_map(|p| match &p.status {
-        PackStatus::Downloading { done, total, .. } => Some((*done, *total)),
-        _ => None,
-    }) {
-        let pct = if total > 0 {
-            (done as f32 / total as f32 * 100.0) as u32
-        } else {
-            0
-        };
-        return (format!("{label} 下载中 {pct}%"), theme.primary);
-    }
-    if packs
-        .iter()
-        .any(|p| matches!(p.status, PackStatus::Failed(_)))
-    {
-        return (format!("{label} 下载失败"), theme.danger);
-    }
-    let ready = packs.iter().filter(|p| p.status.is_ready()).count();
-    let text = if ready == 0 {
-        format!("{label} 未下载")
-    } else {
-        format!("{label} {ready}/{}", packs.len())
-    };
-    (text, theme.warning)
-}
+/// 快捷键出错的那类浮出通知：同一种只留一条，新的会替换旧的。
+struct HotkeyNotice;

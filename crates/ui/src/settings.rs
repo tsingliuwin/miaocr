@@ -23,6 +23,11 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
+/// 结果默认保存目录（`~/.miaocr/output`）。设置里另选了目录就用另选的。
+pub fn default_output_dir() -> PathBuf {
+    data_dir().join("output")
+}
+
 /// 界面主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +86,7 @@ pub struct AppSettings {
     /// 推理线程数，0 表示自动。
     #[serde(default)]
     pub threads: usize,
-    /// 结果默认保存目录，空表示 `~/Pictures/喵Agent`。
+    /// 结果自己另选的保存目录；空或者只有空白时用 [`default_output_dir`]。
     #[serde(default)]
     pub output_dir: Option<String>,
     #[serde(default)]
@@ -166,19 +171,11 @@ impl AppSettings {
         }
     }
 
-    /// 结果默认保存目录（不存在时创建）。
+    /// 结果保存目录（不存在时创建）：另选了就用另选的，否则是 `~/.miaocr/output`。
     pub fn output_dir(&self) -> PathBuf {
         let dir = match self.output_dir.as_deref() {
             Some(s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
-            _ => {
-                let pictures = std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("Pictures")
-                    .join("喵Agent");
-                pictures
-            }
+            _ => default_output_dir(),
         };
         let _ = std::fs::create_dir_all(&dir);
         dir
@@ -283,6 +280,28 @@ mod tests {
             assert_eq!(ThemeSetting::from_key(t.key()), t);
         }
         assert_eq!(ThemeSetting::from_key("nonsense"), ThemeSetting::System);
+    }
+
+    /// 结果默认存到数据目录下的 output 子目录；另选过目录就用另选的
+    #[test]
+    fn output_dir_defaults_to_data_dir_subfolder() {
+        let default = default_output_dir();
+        assert_eq!(default, data_dir().join("output"));
+        assert_eq!(AppSettings::default().output_dir(), default);
+        assert_eq!(
+            AppSettings { output_dir: Some("  ".into()), ..Default::default() }.output_dir(),
+            default,
+            "只有空白也算没填"
+        );
+        let picked = std::env::temp_dir().join(format!("miaocr_output_test_{}", std::process::id()));
+        let dir = AppSettings {
+            output_dir: Some(picked.display().to_string()),
+            ..Default::default()
+        }
+        .output_dir();
+        assert_eq!(dir, picked);
+        assert!(dir.is_dir(), "目录不存在时会创建");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

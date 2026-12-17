@@ -18,7 +18,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::ActiveTheme;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use llm::ChatMessage;
@@ -94,7 +94,7 @@ impl ChatPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("问点什么，比如：屏幕上现在写了什么？")
+                .placeholder("问点什么，或者让我看看屏幕…")
                 .submit_on_enter(true)
         });
         cx.subscribe(
@@ -387,7 +387,7 @@ impl ChatPage {
                     .flex_1()
                     .text_sm()
                     .text_color(theme.foreground)
-                    .child("还没有配置大模型接口。填好 API Key 就能对话；只想看看界面，可以把接口地址填成 mock://"),
+                    .child("还没有配置大模型的接口，填好接口地址和 API Key 后就能开始对话。"),
             )
             .child(
                 Button::new("chat-setup")
@@ -453,10 +453,22 @@ impl ChatPage {
             .child(
                 Empty::new().header(
                     EmptyHeader::new()
-                        .media(EmptyMedia::new().child(Icon::new(IconName::MessageSquare)))
-                        .title(EmptyTitle::new().child("问点什么，或者让我看看屏幕"))
+                        // 猫头 logo 自带透明底，不要套图标那种灰色小方块
+                        .media(EmptyMedia::new().mb_3().child(match crate::images::logo() {
+                            Some(logo) => img(logo)
+                                .size(px(72.))
+                                .object_fit(ObjectFit::Contain)
+                                .into_any_element(),
+                            None => Icon::new(IconName::MessageSquare).into_any_element(),
+                        }))
+                        .title(EmptyTitle::new().text_xl().child("你好，我是喵Agent"))
+                        // 说明按句子分两行写：容器只有 24rem 宽，连成一句会在词中间被折行
                         .description(EmptyDescription::new().child(
-                            "回答只来自本机的 OCR 和截图，不会编造屏幕上的内容；要动屏幕或文件之前会先说明",
+                            v_flex()
+                                .items_center()
+                                .gap_1()
+                                .child("读屏幕、认图片、听录音、开口说话，都交给本机的小模型。")
+                                .child("不知道从哪儿开始，就从下面挑一句。"),
                         )),
                 ),
             )
@@ -549,7 +561,7 @@ impl ChatPage {
         let button: AnyElement = if busy {
             Button::new("chat-stop")
                 .outline()
-                .compact()
+                .small()
                 .icon(IconName::Square)
                 .label(if stopping { "正在停止…" } else { "停止" })
                 .disabled(stopping)
@@ -558,7 +570,7 @@ impl ChatPage {
         } else {
             Button::new("chat-send")
                 .primary()
-                .compact()
+                .small()
                 .icon(IconName::Send)
                 .label("发送")
                 .on_click(cx.listener(|this, _ev, _w, _cx| this.send_requested = true))
@@ -567,7 +579,10 @@ impl ChatPage {
         v_flex()
             .w_full()
             .gap_1()
-            .p_2()
+            // 底部留白比四周小一点：下面那行（提示、模型名、发送）是整块里最矮的一行，不用占那么高
+            .pt_2()
+            .px_2()
+            .pb_1p5()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(if focused {
@@ -596,7 +611,6 @@ impl ChatPage {
                     .w_full()
                     .gap_3()
                     .px_2()
-                    .pb_0p5()
                     .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(
                         "Enter 发送 · Shift+Enter 换行",
                     ))

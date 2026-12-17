@@ -1,7 +1,7 @@
 //! 图片在 `image::DynamicImage` 与 GPUI 渲染图之间的转换，以及按扩展名判断文件类型。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, ClipboardEntry, Context, RenderImage};
@@ -62,6 +62,18 @@ fn decode_oriented(mut decoder: impl ImageDecoder) -> Result<DynamicImage> {
 /// GPUI 约定 BGRA 字节序，这里原地交换 R/B。
 pub fn render_image(img: &DynamicImage, max_edge: u32) -> Arc<RenderImage> {
     frame_from_rgba(scaled(img, max_edge).to_rgba8())
+}
+
+/// 应用的猫头图标（仓库根目录的 `assets/logo.png`，和 exe、托盘用的是同一个），编进程序里，只解码一次。
+/// 最长边 256 像素：首页按 72 逻辑像素显示，高分屏上也够清楚。
+pub fn logo() -> Option<Arc<RenderImage>> {
+    static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        image::load_from_memory(include_bytes!("../../../assets/logo.png"))
+            .ok()
+            .map(|img| render_image(&img, 256))
+    })
+    .clone()
 }
 
 /// 同 [`render_image`]，但透明区域下面垫一层灰白棋盘格，让抠图结果里的透明部分看得出来。

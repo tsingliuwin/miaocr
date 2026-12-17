@@ -1,12 +1,11 @@
 //! 设置：标题栏的设置图标打开的圆角弹窗。弹窗用 gpui-component 的 `Dialog`，里面是组件自带的
 //! `Settings`：左侧是可以搜索的导航（只有页面，不折叠出分组的子项），右侧是分组后的设置项。改动即时保存到 `~/.miaocr/settings.json`
-//!（模型接口存在 `agent_config.json`）。页面是 通用 / 快捷键 / 模型 / 关于；项目主打本地模型，
+//!（模型接口存在 `agent_config.json`）。页面是 通用 / 模型 / 关于（快捷键在「通用」里）；项目主打本地模型，
 //! 百度 AI Studio 那套云端 OCR 配置不在设置里（字段还留在 `settings.json` 里，供那个引擎继续用）。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::setting::{
     RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
     SettingsState,
@@ -23,9 +22,12 @@ use crate::tray;
 use crate::workbench::threads_stepper;
 
 /// 弹窗里内容区的高度。弹窗的高度由内容决定，要给它一个确定的高度，里面的页面才能滚动。
-const CONTENT_HEIGHT: Pixels = px(540.);
+const CONTENT_HEIGHT: Pixels = px(560.);
 /// 弹窗宽度。
 const DIALOG_WIDTH: Pixels = px(860.);
+/// 设置弹窗左侧导航的宽度（和主窗口的侧栏一样宽）。固定不动：组件会在导航和内容之间画一条拖拽分隔线，
+/// 宽度固定了才盖得住。
+const NAV_WIDTH: Pixels = px(180.);
 
 pub struct SettingsPage {
     settings: Entity<AppSettings>,
@@ -115,7 +117,15 @@ impl SettingsPage {
         let page = entity.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let content = page.update(cx, |page, cx| page.element(cx));
-            dialog.title("设置").w(DIALOG_WIDTH).child(content)
+            // 不用弹窗自带的标题行（它横跨整个弹窗，导航就通不了顶，右侧第一行就是页面名）。
+            // 左、上、下的内边距归零，导航贴着弹窗的左上角一直到底；右侧内容照旧留 16 像素右边距，
+            // 关闭按钮由组件定在右上角
+            dialog
+                .pl_0()
+                .pt_0()
+                .pb_0()
+                .w(DIALOG_WIDTH)
+                .child(content)
         });
     }
 
@@ -131,20 +141,46 @@ impl SettingsPage {
         });
     }
 
-    /// 弹窗里的内容：左侧导航和右侧的当前页。
+    /// 弹窗里的内容：左侧导航（通顶）和右侧的当前页，两栏靠底色区分、不画线。
     fn element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let chrome = crate::app::chrome_bg(cx);
+        // 导航用外壳那一档底色；左上、左下两个角跟着弹窗的圆角，不然灰底会从圆角里露出来
+        let nav = StyleRefinement::default()
+            .bg(chrome)
+            .rounded_tl(theme.radius_lg)
+            .rounded_bl(theme.radius_lg);
         div()
             .w_full()
             .h(CONTENT_HEIGHT)
+            .relative()
             .child(
                 Settings::new("app-settings")
                     .state(&self.state)
-                    .pages([
-                        self.general_page(cx),
-                        self.hotkey_page(cx),
-                        self.model_page(cx),
-                        self.about_page(cx),
-                    ]),
+                    .sidebar_width(NAV_WIDTH)
+                    .sidebar_size_range(NAV_WIDTH..NAV_WIDTH)
+                    .sidebar_style(&nav)
+                    .pages([self.general_page(cx), self.model_page(cx), self.about_page(cx)]),
+            )
+            // 组件在两栏之间画了一条 1 像素的拖拽分隔线（拖动时还有一个 3 像素宽的圆点），没有接口关掉。
+            // 导航宽度固定后它的位置是确定的，用和两侧底色相同的细条盖住
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(NAV_WIDTH - px(2.))
+                    .w(px(3.))
+                    .bg(chrome),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(NAV_WIDTH + px(1.))
+                    .w(px(1.))
+                    .bg(theme.background),
             )
             .into_any_element()
     }
@@ -155,40 +191,54 @@ impl SettingsPage {
         let entity = cx.entity();
         let settings = self.settings.clone();
 
-        // 换主题要带着窗口刷新，所以用自己的下拉按钮
-        let theme_item = SettingItem::render({
-            let entity = entity.clone();
-            let settings = settings.clone();
-            move |_options, _window, cx| {
-                let current = settings.read(cx).theme();
-                let entity = entity.clone();
-                Button::new("settings-theme")
-                    .outline()
-                    .compact()
-                    .label(format!("{}  ▾", current.label()))
-                    .dropdown_menu(move |menu, _window, _cx| {
-                        let mut menu = menu;
-                        for option in [
-                            ThemeSetting::System,
-                            ThemeSetting::Light,
-                            ThemeSetting::Dark,
-                        ] {
+        // 外观用分段按钮选：跟随系统 / 浅色 / 深色。换主题要带着窗口刷新，所以自己接点击
+        let theme_item = SettingItem::new(
+            "主题",
+            SettingField::render({
+                let entity = cx.entity();
+                let settings = self.settings.clone();
+                move |_options, _window, cx| {
+                    let current = settings.read(cx).theme();
+                    // 分组会接管每个按钮自己的点击回调，所以只能用分组级的回调判断点的是哪一项
+                    const OPTIONS: [ThemeSetting; 3] = [
+                        ThemeSetting::System,
+                        ThemeSetting::Light,
+                        ThemeSetting::Dark,
+                    ];
+                    ToggleGroup::new("settings-theme")
+                        .segmented()
+                        .single()
+                        .child(
+                            Toggle::new("theme-system")
+                                .label("跟随系统")
+                                .checked(current == ThemeSetting::System),
+                        )
+                        .child(
+                            Toggle::new("theme-light")
+                                .label("浅色")
+                                .checked(current == ThemeSetting::Light),
+                        )
+                        .child(
+                            Toggle::new("theme-dark")
+                                .label("深色")
+                                .checked(current == ThemeSetting::Dark),
+                        )
+                        .on_click({
                             let entity = entity.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(option.label())
-                                    .checked(option == current)
-                                    .on_click(move |_ev, window, cx| {
-                                        entity.update(cx, |this: &mut SettingsPage, cx| {
-                                            this.set_theme(option, window, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    })
-            }
-        })
-        .id("settings-theme-item");
+                            move |states: &Vec<bool>, window, cx| {
+                                // single 模式下点已经选中的那一项会全部变成未选中，这时保持原样
+                                if let Some(option) = states
+                                    .iter()
+                                    .position(|&on| on)
+                                    .and_then(|ix| OPTIONS.get(ix).copied())
+                                {
+                                    entity.update(cx, |this, cx| this.set_theme(option, window, cx));
+                                }
+                            }
+                        })
+                }
+            }),
+        );
 
         // 置顶要动真实的窗口，所以用自己的开关；状态和标题栏的图钉是同一个
         let topmost_item = SettingItem::new(
@@ -275,6 +325,11 @@ impl SettingsPage {
             )
             .group(
                 SettingGroup::new()
+                    .item(Self::heading("快捷键"))
+                    .item(self.hotkey_item()),
+            )
+            .group(
+                SettingGroup::new()
                     .item(Self::heading("推理与输出"))
                     .item(threads_item)
                     .item(output_dir_item),
@@ -282,13 +337,13 @@ impl SettingsPage {
     }
 
     /// 截图识别的全局快捷键：下拉里选预设。托盘没起来时说明一句。
-    fn hotkey_page(&self, _cx: &mut Context<Self>) -> SettingPage {
+    fn hotkey_item(&self) -> SettingItem {
         let settings = self.settings.clone();
         let options = tray::HOTKEY_OPTIONS
             .iter()
             .map(|(value, label)| (SharedString::from(*value), SharedString::from(*label)))
             .collect::<Vec<_>>();
-        let hotkey_item = SettingItem::new(
+        SettingItem::new(
             "截图识别快捷键",
             SettingField::dropdown(
                 options,
@@ -313,10 +368,7 @@ impl SettingsPage {
             "在任何程序里按下都会框选屏幕，识别结果贴着选区弹出来"
         } else {
             "托盘没有启动（--no-tray，或这个平台暂不支持），快捷键不生效"
-        });
-        SettingPage::new("快捷键")
-            .icon(Icon::new(IconName::ScanText))
-            .group(SettingGroup::new().item(Self::heading("截图识别")).item(hotkey_item))
+        })
     }
 
     fn model_page(&self, _cx: &mut Context<Self>) -> SettingPage {

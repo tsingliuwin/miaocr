@@ -49,7 +49,7 @@ miaocr/                    (workspace root，虚拟 manifest，无根包)
 ├── crates/llm             模型接缝：OpenAI/DeepSeek 兼容 + function calling + Mock
 ├── crates/ui              界面（唯一可执行入口，crate 名 miaocr-ui，产物 miaocr.exe）
 │   ├── main.rs            启动：日志钩子、运行时初始化、开窗、启动参数
-│   ├── app.rs             根视图 AppShell：标题栏 + 侧栏 + 路由 + 状态条
+│   ├── app.rs             根视图 AppShell：标题栏 + 通栏侧栏（底部品牌区）+ 路由
 │   ├── pages/{ocr,asr,tts,tool}.rs  文字识别 / 语音识别 / 语音合成专页，其余应用共用通用工作台
 │   ├── pages/chat.rs      首页：「问 AI」对话页；pages/compose/{translate,live}.rs  截图翻译朗读 / 实时字幕
 │   ├── agent_bridge.rs    问 AI 的界面桥：系统提示词快照、一轮对话的执行与事件（TurnObserver）
@@ -215,8 +215,8 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 
 | 用途 | 组件 |
 |---|---|
-| 外壳 | `TitleBar`（自绘标题栏，`TitleBar::window_options()`）、`Sidebar` + `SidebarGroup/SidebarMenuItem`、`StatusBar` |
-| 按钮 / 图标按钮 | `Button` + `IconName`（内置 Lucide 图标，需 `with_assets(AllAssets)`） |
+| 外壳 | `TitleBar`（自绘标题栏，`TitleBar::window_options()`）、`Sidebar` + `SidebarGroup/SidebarMenuItem`、`Sidebar::footer`（底部品牌区） |
+| 按钮 / 图标按钮 | `Button` + `IconName`（内置 Lucide 图标，需 `with_assets(AllAssets)`）；分段按钮用 `ToggleGroup::new(..).segmented().single()` + `Toggle`（设置里的主题选择） |
 | 分组与卡片 | `GroupBox`、自绘 `card()`（`workbench`） |
 | 输入 | `Input` / `InputState`、`Textarea` / `TextareaState`（多行，`TextareaState::new(window, cx)`）、`Slider` / `SliderState`、`Switch`、`Button::dropdown_menu` |
 | 自绘 | `canvas`（波形、录音电平条） |
@@ -327,7 +327,8 @@ ModelScope 在国内最快，它的文件接口还直接给出每个文件的大
 ```
 
 工具：原来的 10 个 + 应用注册表里每个能「一次输入一次输出」的应用（`app_ocr`、`app_matting`、`app_tts`、
-`app_snap_translate`…；要持续听麦克风的实时字幕不算）。结果目录由设置里的「结果保存目录」决定。
+`app_snap_translate`…；要持续听麦克风的实时字幕不算）。结果目录由设置里的「结果保存目录」决定，
+默认是数据目录下的 `~/.miaocr/output`；设置里另选的目录启动时和之后每隔几秒（`sync_external_config`）都会推给工具。
 
 ### 快捷捕获：托盘 → 全局快捷键 → 结果浮窗
 
@@ -357,8 +358,8 @@ tray.rs：独立线程里一个看不见的窗口，Shell_NotifyIconW 放图标�
 - 结果浮窗（`popup.rs`）是独立的 `WindowKind::PopUp` 窗口：贴着选区放（下面放不下放上面），同一时间只留一个；
   复制、问 AI（叫回主窗口并带上文字）、Esc 关闭。选区坐标是物理像素，窗口位置要逻辑像素，
   中间按 `platform::monitor_of` 查到的显示器缩放换算。
-- 快捷键在设置弹窗的「快捷键」页下拉里选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
-  被别的程序占用时状态条右侧会提示。
+- 快捷键在设置弹窗「通用」页的「快捷键」分组里下拉选（默认 Ctrl+Shift+Q；QQ 的 Ctrl+Alt+A、微信的 Alt+A、Snipaste 的 F1 这些常见的都避开），
+  被别的程序占用时弹一条浮出的通知（右上角，5 秒后自动消失；`AppShell::toast_error`）。
 
 关键点：
 - **模型可见 ⟺ 可追溯**：工具 schema 与系统提示词「工具指导 section」由 `ToolRegistry::add_to_prompt` 同源生成。
@@ -466,7 +467,7 @@ DirectML 能初始化、极简模型能跑，说明接法本身是对的；真�
 
 ```powershell
 $env:PATH = "target\debug;$env:PATH"       # 进程要能找到 DirectML.dll（build.ps1 会把它放到这儿）
-$env:MIAOCR_DEVICE = "gpu"; .\target\debug\miaocr.exe --no-tray      # 状态条会显示 GPU
+$env:MIAOCR_DEVICE = "gpu"; .\target\debug\miaocr.exe --no-tray --log  # 界面上不显示推理设备；run.log 里有「推理设备：…」一行
 
 # 跑 CPU / GPU 对比测试（要真实模型；切换了全局设备，必须单独跑、单线程）
 $env:MIAOCR_TEST_MODELS = "1"; $env:MIAOCR_TEST_IMAGE = "<一张照片>"; $env:MIAOCR_TEST_GPU = "1"
@@ -524,7 +525,7 @@ GPU 模式下加载或推理失败会直接报错，并提示「去掉环境变�
 | `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）已接线但没进界面：GT 730 上真实模型跑不了，只留 `MIAOCR_DEVICE=gpu` 实验开关（见 §6「推理设备」） |
 | 打包与发版（`package.ps1`、`release.yml`） | ✅ 本地 `package.ps1` 全量跑通（约 16 分钟）：release 构建 + 音频引擎 + 两个 zip；打包目录里的程序启动后能找到 `audio-engine\` 里的引擎。GitHub Actions 的工作流改了，还没在远端跑过 |
 | `apps`：注册表、`AppMeta` / `ParamSchema` / `Input` / `Output` | ✅ 12 个应用：文字识别、图片去背景、图像超分、图片打标、图片分类、公式识别、表格识别、语音识别、语音合成、截图翻译朗读、证件照、实时字幕 |
-| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置弹窗、状态条 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
+| UI：侧栏工作台、首页、各工具页、组合应用页、问 AI、模型管理、设置弹窗 | ✅ 通用工具页承载 6 个视觉应用 + 证件照；截图翻译朗读和实时字幕有专用页；问 AI 是对话页 |
 | vision（7 引擎 + 检测 + 安装；PP-OCRv6 small，v5 自动回落）| ✅ 模型下载已改走 modelhub；新增 `ocr_line`（只识别不检测） |
 | 视觉模型 `vision/src/models` | ✅ 去背景（IS-Net、U²-Netp）、超分（Real-ESRGAN ×4）、打标（WD14 v3）、图片分类（中文 CLIP）、公式识别（TexTeller）、表格识别（SLANet-plus + PP-OCR），均在真实模型与界面上验证 |
 | 图片描述 | ⏸ 首版不纳入：能在 CPU 上流畅运行的小模型（ViT-GPT2、BLIP 等）只输出英文描述，效果一般；图片理解留到接入多模态大模型的「问 AI」 |
