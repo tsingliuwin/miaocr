@@ -166,7 +166,8 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   运行时快照会告诉模型可以随时 `ocr_read` 这块区域）。系统提示词里的 `agent:attachments` 一节排在各个工具说明之前
 - `math.rs` — 对话里的公式：两个 Markdown 插件（`InlineMath` 认领 `$…$`，`DisplayMath` 认领 `$$…$$`）。LaTeX 用 RaTeX 排版
   （KaTeX 排版规则的纯 Rust 实现，字体编在程序里，不依赖系统里的数学字体），输出自带字形轮廓的 SVG，GPUI 当图片画：
-  行内的和周围文字按基线对齐，独占一行的居中，比内容区还宽时缩小到放得下。同一个公式（同样的字号、颜色）只排一次，图缓存在进程里。
+  行内的和周围文字按基线对齐，独占一行的居中，比内容区还宽时缩小到放得下。公式的 em 是正文字号乘 `SCALE`
+  （数学字形的 x 高度约 0.43 em，界面字体约 0.52 em，不放大就显得小一号）。同一个公式（同样的字号、颜色）只排一次，图缓存在进程里。
   排不出来的公式（括号不配对、不认识的命令）不认领，组件原样显示源码；「花了 $5 又花了 $10」这种美元符没贴着内容的文字
   也不认领（Pandoc 的规定，Markdown 解析器会把这两个美元符之间当成公式）。RaTeX 很新（2026 年 3 月才发布第一个版本，
   单个维护者），版本钉在 `~0.1.16`，升之前先看它的更新记录
@@ -443,7 +444,8 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
     审查的办法：各页跑一遍 `find:role:button;find:role:switch;…`，看 `label=` 为空的有哪几个。
 - **给 Markdown 排版加自定义节点用 `MarkdownPlugin`**（`gpui_kit::base::text`，`math.rs` 是现成的例子）：`parse` 认领 mdast 节点、
   包进 `MarkdownNode`（返回 `None` 就交给组件按默认方式显示）；行内节点用 `render_inline` 返回 `InlineElement`
-  （`.with_baseline` 对齐基线，周围文字的字号、颜色从 `InlineRenderContext` 取）；块级节点把 `is_block` 设成 true、用 `render`
+  （`.with_baseline` 对齐基线，它的值是元素**顶边到基线**的距离，不是基线以下的那一段——2026-12-18 写反过，
+  行内公式整体偏下；周围文字的字号、颜色从 `InlineRenderContext` 取）；块级节点把 `is_block` 设成 true、用 `render`
   返回整块元素（这里拿不到周围文字的样式，字号、颜色由页面通过插件自己的字段传进来）。mdast 类型的公开路径是
   `gpui_kit::base::text::markdown_ast`（`markdown_ext` 模块本身是私有的）。文本库有一处误排：段落以 `**1. 标题**：` 开头时
   会被当成列表项、星号叠在字上，所以回复的文字先经 `reply_text` 整理再拿去排版。

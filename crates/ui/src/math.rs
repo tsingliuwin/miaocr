@@ -81,6 +81,10 @@ static CACHE: OnceLock<Mutex<HashMap<CacheKey, MathImage>>> = OnceLock::new();
 /// 缓存最多放这么多张图，超过就整个清空（对话很长时也不至于一直涨）
 const CACHE_LIMIT: usize = 1024;
 
+/// 数学字形比正文的字矮：x 的高度约 0.43 em，界面字体约 0.52 em。公式按这个倍数放大，
+/// 行内的公式才和旁边的字看着一样大
+pub(crate) const SCALE: f32 = 1.2;
+
 /// 把公式排成图。`em` 是一个 em 等于多少逻辑像素，`color` 是文字的颜色。
 /// 排不出来时返回 `None`（调用方原样显示源码）。
 fn image_for(formula: &Formula, em: f32, color: Hsla) -> Option<MathImage> {
@@ -128,7 +132,8 @@ fn image_for(formula: &Formula, em: f32, color: Hsla) -> Option<MathImage> {
         image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
         width: root.width as f32 * em + 2. * padding_px,
         height: (root.height + root.depth) as f32 * em + 2. * padding_px,
-        baseline: root.depth as f32 * em + padding_px,
+        // 基线在图片里的位置：顶边的留白，加上公式在基线以上的那一段
+        baseline: root.height as f32 * em + padding_px,
     };
     if cache.len() >= CACHE_LIMIT {
         cache.clear();
@@ -175,8 +180,7 @@ impl MarkdownPlugin for InlineMath {
         _cx: &mut App,
     ) -> Option<InlineElement> {
         let formula = node.data::<Formula>()?;
-        // 数学字形比正文的字矮一点，稍微放大些才和正文看着一样大
-        let em = f32::from(context.font_size()) * 1.08;
+        let em = f32::from(context.font_size()) * SCALE;
         let image = image_for(formula, em, context.text_style().color)?;
         Some(InlineElement::new(picture(&image)).with_baseline(px(image.baseline)))
     }
@@ -263,21 +267,35 @@ mod tests {
         assert!(Formula::block(" \\int_0^1 x\\,dx \n").is_some());
     }
 
-    /// 认领下来的公式都排得出图（图的大小和基线都是正数；带下标的公式基线在图片中间偏下）
+    /// 认领下来的公式都排得出图；基线是「图片顶边到公式基线」的距离：上标把顶边抬高、基线离顶边更远，
+    /// 下标只让图往下长、基线离顶边不变（2026-12-18 这里曾经按基线以下的高度算，行内公式整体偏下）
     #[test]
     fn claimed_formulas_render_to_an_image() {
         let black = gpui_kit::black();
-        let (Some(simple), Some(scripts)) = (
+        let (Some(plain), Some(scripts), Some(raised)) = (
             Formula::inline("$x$", "x"),
             Formula::inline("$a_2$", "a_2"),
+            Formula::inline("$x^2$", "x^2"),
         ) else {
             panic!("valid formulas");
         };
-        let simple = super::image_for(&simple, 16., black).expect("image");
-        assert!(simple.width > 4. && simple.height > 4.);
+        let plain = super::image_for(&plain, 16., black).expect("image");
+        assert!(plain.width > 4. && plain.height > 4.);
         let scripts = super::image_for(&scripts, 16., black).expect("image");
-        assert!(scripts.height > simple.height, "下标伸到基线下面");
-        assert!(scripts.baseline > simple.baseline, "基线离顶边更远");
-        assert!(scripts.baseline < scripts.height, "基线在图片里面");
+        assert!(scripts.height > plain.height, "下标伸到基线下面，图更高");
+        assert!(
+            (scripts.baseline - plain.baseline).abs() < 1.,
+            "下标不改变基线离顶边的距离：{} vs {}",
+            scripts.baseline,
+            plain.baseline
+        );
+        let raised = super::image_for(&raised, 16., black).expect("image");
+        assert!(
+            raised.baseline > plain.baseline + 3.,
+            "上标抬高顶边，基线离顶边更远：{} vs {}",
+            raised.baseline,
+            plain.baseline
+        );
+        assert!(raised.baseline < raised.height, "基线在图片里面");
     }
 }

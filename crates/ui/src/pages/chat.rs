@@ -2848,9 +2848,9 @@ impl Render for ChatPage {
             }
             // 工具还在跑的时候不画「正在思考」那条：这时模型在等工具的结果（见 `thinking_visible`）
             let thinking = thinking_visible(&self.entries);
-            // 独占一行的公式用的字号：和回复正文一样大（正文是 `text_sm`，即 0.875 rem）；
-            // 数学字形比正文矮一点，再放大些才看着一样大
-            let math_em = f32::from(window.rem_size()) * 0.875 * 1.15;
+            // 独占一行的公式用的字号：和回复正文一样大（正文是 `text_sm`，即 0.875 rem），
+            // 再按 `math::SCALE` 放大（数学字形比正文的字矮）
+            let math_em = f32::from(window.rem_size()) * 0.875 * crate::math::SCALE;
             for (index, entry) in self.entries.iter().enumerate() {
                 if !thinking && matches!(entry, Entry::Assistant { pending: true, .. }) {
                     continue;
