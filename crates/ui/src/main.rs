@@ -24,6 +24,7 @@ mod icons;
 mod images;
 mod logging;
 mod mac_perm;
+mod math;
 mod models_page;
 mod ocr_worker;
 mod overlay;
@@ -32,6 +33,7 @@ mod platform;
 mod popup;
 #[cfg(target_os = "windows")]
 mod region_picker;
+mod reply_text;
 mod session;
 mod settings;
 mod settings_page;

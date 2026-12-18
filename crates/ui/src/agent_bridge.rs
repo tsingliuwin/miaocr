@@ -538,7 +538,8 @@ pub fn chat_turn(
 /// 不联网的模拟模型：第一次请求调用语音合成工具，之后把工具返回的内容复述一遍。
 /// 用来在没有接口的情况下走通「问 AI」的界面流程。
 /// 环境变量 `MIAOCR_MOCK_IMAGE` 指向一张图片时，拿到语音的结果后再对这张图调一次超分工具
-/// （验证图片卡片）；回复里带一点 Markdown（验证排版）。
+/// （验证图片卡片）；`MIAOCR_MOCK_DELAY_MS` 让它每次回答前停一会儿（验证「正在思考」）；
+/// 回复里带一点 Markdown（验证排版）。
 pub struct MockClient {
     calls: Mutex<u32>,
 }
@@ -556,6 +557,19 @@ fn mock_image() -> Option<String> {
     std::env::var("MIAOCR_MOCK_IMAGE")
         .ok()
         .filter(|path| !path.trim().is_empty())
+}
+
+/// 调试开关 `MIAOCR_MOCK_DELAY_MS`：模拟模型每次回答前停这么久（最多一分钟），模拟真实模型的延迟。
+/// 脚本验证用：不设的话一轮对话瞬间跑完，拍不到「正在思考」和工具运行中的画面。
+fn mock_delay() {
+    let ms = std::env::var("MIAOCR_MOCK_DELAY_MS")
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(60_000);
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// 模拟模型在回复里原样附上的附件说明最多这么多个字。
@@ -577,6 +591,7 @@ pub fn attachment_excerpt(user_message: &str) -> Option<String> {
 
 impl LlmClient for MockClient {
     fn chat(&self, req: &llm::ChatRequest) -> Result<ChatResponse, String> {
+        mock_delay();
         let call = {
             let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
             *calls += 1;

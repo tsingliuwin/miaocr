@@ -33,6 +33,13 @@ llm = { path = "../llm" }
 # 只用它的库：数据目录的布局（`paths`）和命令行的参数定义，界面和命令行共用一份
 miaocr-cli = { path = "../cli" }
 modelhub = { path = "../modelhub" }
+# 对话里的公式：LaTeX → 排版 → 自带字形轮廓的 SVG。RaTeX 是 KaTeX 排版规则的纯 Rust 实现，
+# 字体编在程序里，不依赖系统里的数学字体。它很新（2026 年 3 月才发布第一个版本），
+# 所以只跟着 0.1.16 之后的修订版走，升之前先看它的更新记录。关掉默认特性是不带化学方程式那部分（用不上，省一点体积）
+ratex-parser = { version = "~0.1.16", default-features = false }
+ratex-layout = { version = "~0.1.16", default-features = false }
+ratex-svg = { version = "~0.1.16", default-features = false, features = ["standalone", "embed-fonts"] }
+ratex-types = "~0.1.16"
 screenshots = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -116,6 +116,17 @@ enum Entry {
     Error(String),
 }
 
+impl Entry {
+    /// 模型答完的一条：文字先经过 `reply_text::for_display` 整理（公式的写法、加粗的序号）再拿去排版。
+    /// 会话文件里记的仍是模型的原话，恢复时也走这里。
+    fn answered(text: String) -> Entry {
+        Entry::Assistant {
+            text: crate::reply_text::for_display(&text),
+            pending: false,
+        }
+    }
+}
+
 /// 卡片要用的数据：图片的缩略图、音频的波形和采样。第一次用到时在后台解码，按文件路径缓存。
 enum Preview {
     Image(Arc<RenderImage>),
@@ -750,6 +761,8 @@ impl ChatPage {
             }
             ChatEvent::Finished { answer, stopped } => {
                 self.busy = false;
+                // 这一轮都结束了还在转圈的工具行（对话线程中途异常退出，没等到它的结果）：标成已停止
+                stop_running_tools(&mut self.entries);
                 if matches!(self.entries.last(), Some(Entry::Assistant { pending: true, .. })) {
                     let replacement = match answer {
                         Ok((text, history)) => {
@@ -763,7 +776,7 @@ impl ChatPage {
                             };
                             self.record(Record::Assistant { text: text.clone() });
                             self.record(update);
-                            Some(Entry::Assistant { text, pending: false })
+                            Some(Entry::answered(text))
                         }
                         Err(message) => {
                             let kind = if stopped {
@@ -832,7 +845,9 @@ impl ChatPage {
 
     // ── 附件：截图、选区、文件 ─────────────────────────────────────────────
 
-    /// 「截图」：收起主窗口，截下它所在的那块显示器，作为附件放进输入框。
+    /// 「截图」：收起主窗口，让用户在屏幕上框一块区域，截下来的图作为附件放进输入框，只跟这一条消息走。
+    /// 和「选区」走的是同一条路（收起窗口 → 框选 → 截图），差别只在「截图」截一次就完了、「选区」一直绑着
+    ///（用户 2026-12-18 定的：原先「截图」截的是整块显示器，不让用户框选）。
     fn capture_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.capturing {
             return;
@@ -840,13 +855,15 @@ impl ChatPage {
         self.capturing = true;
         cx.notify();
         let jobs = self.jobs.clone();
-        crate::capture::capture_screen_hidden(window, cx, &jobs, |this, shot, hidden, cx| {
+        crate::capture::pick_region_hidden(window, cx, &jobs, |this, picked, hidden, cx| {
             this.capturing = false;
             this.restore_window(hidden, cx);
-            match shot {
-                Ok(image) => {
+            match picked {
+                Ok(Some((_region, image))) => {
                     this.stage_image(&image, "屏幕截图", cx);
                 }
+                // 框选时按 Esc 或点了右键：什么都不带
+                Ok(None) => {}
                 Err(e) => this.toast(format!("截图失败：{e}"), cx),
             }
         });
@@ -1786,7 +1803,7 @@ impl ChatPage {
             .into_any_element()
     }
 
-    fn render_entry(&self, index: usize, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(&self, index: usize, entry: &Entry, math_em: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let id = ("chat-entry", index as u64);
         match entry {
@@ -1824,20 +1841,29 @@ impl ChatPage {
             }
             Entry::Assistant { text, pending } => {
                 let bubble = if *pending {
+                    // 转圈的加载图标和工具行里的是同一个：会动，看得出还在等
                     Bubble::new().with_variant(BubbleVariant::Muted).child(
                         h_flex()
                             .gap_2()
-                            .child(Icon::new(IconName::LoaderCircle).size_4())
+                            .child(Spinner::new().with_size(px(14.)))
                             .child("正在思考…"),
                     )
                 } else {
                     // 回复按 Markdown 排：诗的换行、列表、代码块才显示得对。
                     // 回复不套气泡：没有边框和底色，文字直接排在页面上（组件的 Ghost 样式）；
-                    // 左右各留 12 像素，文字和下面工具行的图标、卡片的左边对齐
+                    // 左右各留 12 像素，文字和下面工具行的图标、卡片的左边对齐。
+                    // 公式（`$…$`、`$$…$$`）交给 `math` 里的两个插件排成图
                     Bubble::new()
                         .with_variant(BubbleVariant::Ghost)
                         .px_3()
-                        .child(TextView::markdown(("chat-md", index as u64), text.clone()))
+                        .child(
+                            TextView::markdown(("chat-md", index as u64), text.clone())
+                                .plugin(crate::math::InlineMath)
+                                .plugin(crate::math::DisplayMath {
+                                    em: math_em,
+                                    color: theme.foreground,
+                                }),
+                        )
                 };
                 Message::new()
                     .id(id)
@@ -2361,14 +2387,7 @@ fn replay(records: &[Record]) -> (Vec<Entry>, bool) {
                     }
                 }
             }
-            Record::Assistant { text } => finish_turn(
-                &mut entries,
-                &mut open,
-                Entry::Assistant {
-                    text: text.clone(),
-                    pending: false,
-                },
-            ),
+            Record::Assistant { text } => finish_turn(&mut entries, &mut open, Entry::answered(text.clone())),
             Record::Notice { kind, text } => finish_turn(
                 &mut entries,
                 &mut open,
@@ -2404,10 +2423,29 @@ fn finish_turn(entries: &mut [Entry], open: &mut bool, replacement: Entry) {
     *open = false;
 }
 
+/// 「正在思考」那条现在要不要画。它是发消息时就加在列表最后、整轮都在的；但工具还在跑的时候
+/// 模型是在等工具的结果，不是在思考——这时不画它，等工具都结束了、再去问模型时才出现。
+fn thinking_visible(entries: &[Entry]) -> bool {
+    !entries
+        .iter()
+        .any(|entry| matches!(entry, Entry::Tool { state: ToolState::Running, .. }))
+}
+
+/// 一轮结束了还在转圈的工具行标成已停止（没等到它的结果），和重启后重放会话时的处理一样。
+fn stop_running_tools(entries: &mut [Entry]) {
+    for entry in entries {
+        if let Entry::Tool { state, .. } = entry {
+            if *state == ToolState::Running {
+                *state = ToolState::Stopped;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // 这个模块 glob 引入了 gpui_kit：测试模块只导入要用的，不能 `use super::*`（gpui 的 `test` 宏会盖掉 `#[test]`）
-    use super::{replay, Entry, ToolState, UNFINISHED};
+    use super::{replay, stop_running_tools, thinking_visible, Entry, ToolState, UNFINISHED};
     use crate::session::{NoticeKind, Record, ToolEnd};
     use agent::{Artifact, ArtifactKind};
     use std::path::PathBuf;
@@ -2572,6 +2610,70 @@ mod tests {
         }
         assert!(matches!(&entries[1], Entry::Assistant { text, pending: false } if text == "第一份是一张截图。"));
         let _ = std::fs::remove_file(&keep);
+    }
+
+    /// 工具还在跑的时候不显示「正在思考」：这时模型在等工具的结果。没有工具在跑时才显示
+    #[test]
+    fn thinking_hides_while_a_tool_is_running() {
+        let user = || Entry::User {
+            text: "看看屏幕".into(),
+            attachments: Vec::new(),
+        };
+        let thinking = || Entry::Assistant {
+            text: String::new(),
+            pending: true,
+        };
+        let tool = |name: &str, state| Entry::Tool {
+            name: name.into(),
+            detail: String::new(),
+            state,
+            artifacts: Vec::new(),
+        };
+
+        // 刚发出去、还没调用工具：显示
+        assert!(thinking_visible(&[user(), thinking()]));
+        // 第一个工具做完了、第二个还在跑：不显示
+        assert!(!thinking_visible(&[
+            user(),
+            tool("app_ocr", ToolState::Done),
+            tool("app_formula", ToolState::Running),
+            thinking(),
+        ]));
+        // 工具都结束了（不管成功、失败还是被停止）：显示，这时模型正在根据结果作答
+        assert!(thinking_visible(&[
+            user(),
+            tool("app_ocr", ToolState::Done),
+            tool("app_formula", ToolState::Failed),
+            thinking(),
+        ]));
+        assert!(thinking_visible(&[user(), tool("app_ocr", ToolState::Stopped), thinking()]));
+    }
+
+    /// 一轮结束时还转圈的工具行标成已停止；其它状态的工具行和别的条目都不动
+    #[test]
+    fn finishing_a_turn_stops_tools_still_spinning() {
+        let tool = |name: &str, state| Entry::Tool {
+            name: name.into(),
+            detail: String::new(),
+            state,
+            artifacts: Vec::new(),
+        };
+        let mut entries = vec![
+            Entry::User {
+                text: "看看屏幕".into(),
+                attachments: Vec::new(),
+            },
+            tool("app_ocr", ToolState::Done),
+            tool("app_formula", ToolState::Running),
+            Entry::Assistant {
+                text: String::new(),
+                pending: true,
+            },
+        ];
+        stop_running_tools(&mut entries);
+        assert!(matches!(&entries[1], Entry::Tool { state: ToolState::Done, .. }));
+        assert!(matches!(&entries[2], Entry::Tool { state: ToolState::Stopped, .. }));
+        assert!(matches!(&entries[3], Entry::Assistant { pending: true, .. }));
     }
 }
 
@@ -2744,8 +2846,16 @@ impl Render for ChatPage {
             if !self.configured() {
                 list = list.child(self.render_setup_banner(cx));
             }
+            // 工具还在跑的时候不画「正在思考」那条：这时模型在等工具的结果（见 `thinking_visible`）
+            let thinking = thinking_visible(&self.entries);
+            // 独占一行的公式用的字号：和回复正文一样大（正文是 `text_sm`，即 0.875 rem）；
+            // 数学字形比正文矮一点，再放大些才看着一样大
+            let math_em = f32::from(window.rem_size()) * 0.875 * 1.15;
             for (index, entry) in self.entries.iter().enumerate() {
-                list = list.child(self.render_entry(index, entry, cx));
+                if !thinking && matches!(entry, Entry::Assistant { pending: true, .. }) {
+                    continue;
+                }
+                list = list.child(self.render_entry(index, entry, math_em, cx));
             }
         }
         let composer = self.render_composer(cx);
