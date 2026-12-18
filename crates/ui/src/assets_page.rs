@@ -570,7 +570,8 @@ impl AssetsPage {
                         .map(|playing| playing.position())
                         .unwrap_or(0.0),
                     toggle,
-                    Rc::clone(&open),
+                    // 页头上已经有「打开 / 所在文件夹」，卡片只管播放
+                    None,
                     cx,
                 )
             }
@@ -583,18 +584,30 @@ impl AssetsPage {
                 false,
                 0.0,
                 Rc::new(cx.listener(|_this, _ev: &ClickEvent, _window, _cx| {})),
-                Rc::clone(&open),
+                None,
                 cx,
             ),
-            (Some((_, Preview::Image { image, width, height })), AssetKind::Image) => image_card(
-                "asset-image".into(),
-                &format!("{label} · {width}×{height}"),
-                *width,
-                *height,
-                Some(Arc::clone(image)),
-                Rc::clone(&open),
-                cx,
-            ),
+            (Some((_, Preview::Image { image, width, height })), AssetKind::Image) => {
+                // 卡片只有图；类型、大小和尺寸写在下面一行
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(image_card(
+                        "asset-image".into(),
+                        *width,
+                        *height,
+                        Some(Arc::clone(image)),
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{label} · {width}×{height}")),
+                    )
+                    .into_any_element()
+            }
             (Some((_, Preview::Text { text, truncated })), AssetKind::Text) => {
                 let mut lines = v_flex().w_full().gap_0p5();
                 for line in text.lines().take(TEXT_LINES) {

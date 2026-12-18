@@ -3,7 +3,8 @@
 //! 程序启动就在这一页：用户直接对话，模型去调用各个本地小模型。模型能调用工具箱里的全部工具
 //!（截屏、OCR、剪贴板，以及应用注册表里的每一个应用 `app_<id>`——应用都通过命令行程序
 //! `miaocr-cli` 执行，和别的 agent 走同一条路径）。途中的工具调用逐条显示，可以随时停；
-//! 工具产出的语音、图片直接摆在对话里（能放、能点开看），不用自己去文件夹里找。
+//! 工具产出的语音、图片直接摆在对话里（能放、能看），不用自己去文件夹里找；
+//! 要找文件时把鼠标停在卡片上，卡片外侧会出现「打开所在文件夹」。
 //! 对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
 //! 每一轮都记进会话文件（`crate::session`），启动时把上一次的对话找回来。
 //! 输入框上可以截图、框选屏幕区域、添加图片和文件（也可以拖进来、粘贴进来）：它们作为附件跟着消息
@@ -44,7 +45,9 @@ use crate::logging::tlog;
 use crate::ocr_worker::OcrJob;
 use crate::session::{self, NoticeKind, Record, Region, ToolEnd};
 use crate::settings::AgentConfig;
-use crate::workbench::{audio_card, file_card, image_card, AudioHost, AudioPlayer, WAVE_BUCKETS};
+use crate::workbench::{
+    audio_card, file_card, image_card, AudioHost, AudioPlayer, CardAction, CardSide, HoverBar, WAVE_BUCKETS,
+};
 use miaocr_cli::paths;
 
 /// 轮询间隔：看一眼接口设置文件有没有改。
@@ -160,6 +163,8 @@ pub struct ChatPage {
     capturing: bool,
     /// 发送前的准备（读选区、识别图片）正在进行。
     preparing: bool,
+    /// 鼠标正停在哪一张卡片上（消息序号，产出序号）：停着时卡片外侧才出现操作区。
+    hovered_card: Option<(usize, usize)>,
 }
 
 impl AudioHost for ChatPage {
@@ -187,10 +192,6 @@ impl ChatPage {
                 // 回车发送，Shift+回车换行（输入框自己处理）
                 if let InputEvent::PressEnter { shift: false, .. } = event {
                     this.send_requested = true;
-                    cx.notify();
-                }
-                // 输入框聚焦 / 失焦时外框要换边框色，跟着重画
-                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                     cx.notify();
                 }
             },
@@ -221,6 +222,7 @@ impl ChatPage {
             region: None,
             capturing: false,
             preparing: false,
+            hovered_card: None,
         };
         page.restore(cx);
         cx.spawn(async move |this, cx| loop {
@@ -633,6 +635,8 @@ impl ChatPage {
         self.discard_attachments();
         self.region = None;
         self.preparing = false;
+        // 卡片都没了，悬停记录也清掉（免得新对话里同位置的卡片一上来就带着操作区）
+        self.hovered_card = None;
         cx.notify();
     }
 
@@ -950,10 +954,17 @@ impl ChatPage {
         }
     }
 
-    /// 用系统默认的程序打开产出文件（看图、听歌都是它）。
+    /// 用系统默认的程序打开产出文件：只有文件卡（含视频）用，音频和图片在对话里直接放、直接看。
     fn open_artifact(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
         if let Some(path) = self.artifact_path(entry, artifact) {
             cx.open_with_system(&path);
+        }
+    }
+
+    /// 在系统的文件管理器里显示产出文件（所在的文件夹）。
+    fn reveal_artifact(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.artifact_path(entry, artifact) {
+            cx.reveal_path(&path);
         }
     }
 
@@ -979,11 +990,13 @@ impl ChatPage {
     }
 
     /// 一条工具产出的卡片：音频能放，图片能看，其余是文件。
+    /// `side` 是卡片靠在哪一边：靠左的卡片（工具产出）操作区在右边，靠右的（用户带的附件）在左边。
     fn render_artifact(
         &self,
         entry: usize,
         n: usize,
         artifact: &Artifact,
+        side: CardSide,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = format!("chat-art-{entry}-{n}");
@@ -1004,7 +1017,7 @@ impl ChatPage {
                     playing.is_some(),
                     playing.map(|playing| playing.position()).unwrap_or(0.0),
                     toggle,
-                    open,
+                    Some(self.hover_bar(entry, n, side, None, cx)),
                     cx,
                 )
             }
@@ -1013,13 +1026,13 @@ impl ChatPage {
                     Some(Preview::Image(preview)) => Some(Arc::clone(preview)),
                     _ => None,
                 };
+                // 图片的说明（选区的尺寸、文件名）悬停时出现在操作区里
                 image_card(
                     id,
-                    &artifact.label,
                     artifact.width.unwrap_or(4),
                     artifact.height.unwrap_or(3),
                     preview,
-                    open,
+                    Some(self.hover_bar(entry, n, side, Some(artifact.label.clone()), cx)),
                     cx,
                 )
             }
@@ -1032,6 +1045,45 @@ impl ChatPage {
                     .unwrap_or_else(|| artifact.path.display().to_string());
                 file_card(id, &name, &artifact.label, IconName::File, open, cx)
             }
+        }
+    }
+
+    /// 音频卡、图片卡外侧的操作区：鼠标停在这张卡片上时才出现（`hovered_card`）。
+    /// 现在只有「打开所在文件夹」一个按钮，以后加别的操作再往 `actions` 里放。
+    fn hover_bar(
+        &self,
+        entry: usize,
+        n: usize,
+        side: CardSide,
+        info: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> HoverBar {
+        let hover = cx.listener(move |this, hovered: &bool, _window, cx| {
+            let key = (entry, n);
+            // 离开的是自己才清掉：鼠标可能已经直接停到另一张卡片上，那一张的记录要留着
+            let now = if *hovered {
+                Some(key)
+            } else if this.hovered_card == Some(key) {
+                None
+            } else {
+                this.hovered_card
+            };
+            if now != this.hovered_card {
+                this.hovered_card = now;
+                cx.notify();
+            }
+        });
+        HoverBar {
+            side,
+            hovered: self.hovered_card == Some((entry, n))
+                || forced_hover().is_some_and(|list| list.contains(&(entry, n))),
+            on_hover: Rc::new(move |hovered, window, cx| hover(&hovered, window, cx)),
+            actions: vec![CardAction {
+                icon: IconName::FolderOpen,
+                tooltip: "打开所在文件夹".to_string(),
+                on_click: Rc::new(cx.listener(move |this, _ev, _window, cx| this.reveal_artifact(entry, n, cx))),
+            }],
+            info,
         }
     }
 
@@ -1132,16 +1184,18 @@ impl ChatPage {
                     );
                 }
                 if !attachments.is_empty() {
+                    // 卡片靠右排成一列；悬停时的操作区在卡片左边，这一列要用满宽度才放得下说明
                     let cards = v_flex()
                         .w_full()
-                        .max_w(px(480.))
                         .gap_2()
                         .items_end()
                         .children(
                             attachments
                                 .iter()
                                 .enumerate()
-                                .map(|(n, attachment)| self.render_artifact(index, n, &attachment.artifact, cx)),
+                                .map(|(n, attachment)| {
+                                    self.render_artifact(index, n, &attachment.artifact, CardSide::Right, cx)
+                                }),
                         );
                     content = content.child(cards);
                 }
@@ -1198,11 +1252,12 @@ impl ChatPage {
                 if artifacts.is_empty() {
                     return chip;
                 }
-                let cards = v_flex().w_full().gap_2().pl_3().children(
+                // 卡片靠左，悬停时的操作区在卡片右边；这一列按内容排宽度，卡片右边的空白不响应悬停
+                let cards = v_flex().w_full().items_start().gap_2().pl_3().children(
                     artifacts
                         .iter()
                         .enumerate()
-                        .map(|(n, artifact)| self.render_artifact(index, n, artifact, cx)),
+                        .map(|(n, artifact)| self.render_artifact(index, n, artifact, CardSide::Left, cx)),
                 );
                 v_flex()
                     .w_full()
@@ -1233,13 +1288,12 @@ impl ChatPage {
         }
     }
 
-    /// 底部的输入框。外层这层就是输入框本身：和页面同色的底、圆角、细边框，聚焦时边框换成主色；
+    /// 底部的输入框。外层这层就是输入框本身：和页面同色的底、圆角、细边框（聚焦时边框也不变）；
     /// 里面的文本区不带自己的边框和底色（原先灰色卡片里再套一个白框，显得又厚又灰）。
     /// 最上面一条是附件栏（有附件或框选了区域才出现），中间是文本区，最下面一行是
-    /// 截图 / 选区 / 附件 / 新对话、提示文字、模型名和发送。
-    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// 截图 / 选区 / 附件 / 新对话，靠右是模型名和发送（这一行不显示操作提示）。
+    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let busy = self.busy;
         let capturing = self.capturing;
         let stopping = busy && self.cancel.load(Ordering::SeqCst);
@@ -1284,11 +1338,7 @@ impl ChatPage {
             .pb_1p5()
             .rounded(theme.radius_lg)
             .border_1()
-            .border_color(if focused {
-                theme.primary
-            } else {
-                theme.border
-            })
+            .border_color(theme.border)
             .bg(theme.background)
             .when(theme.shadow, |this| {
                 this.shadow(vec![BoxShadow {
@@ -1354,9 +1404,8 @@ impl ChatPage {
                             .disabled(self.entries.is_empty())
                             .on_click(cx.listener(|this, _ev, _w, cx| this.new_conversation(cx))),
                     )
-                    .child(div().flex_1().text_xs().text_color(theme.muted_foreground).child(
-                        "Enter 发送 · Shift+Enter 换行",
-                    ))
+                    // 这一行不显示「Enter 发送」之类的操作提示；中间撑开，让模型名和发送靠右
+                    .child(div().flex_1())
                     // 模型名放在发送按钮前面，一眼能看到这句话会交给谁；纯文字，不带底色
                     .child(
                         div()
@@ -1482,6 +1531,25 @@ impl ChatPage {
 fn config_mtime() -> Option<SystemTime> {
     // 接口配置在设置文件里；主题、线程数这些改动也会动这个文件，多读一次配置不算什么
     crate::settings::settings_mtime()
+}
+
+/// 调试开关 `MIAOCR_HOVER_CARD=消息序号,产出序号[;…]`：让这几张卡片一直按「鼠标停在卡片上」画。
+/// 给脚本截图用：测试窗口弹出来时真实的鼠标可能正落在里面，合成的鼠标移动靠不住。
+fn forced_hover() -> Option<Vec<(usize, usize)>> {
+    static FORCED: std::sync::OnceLock<Option<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+    FORCED
+        .get_or_init(|| {
+            let list = std::env::var("MIAOCR_HOVER_CARD")
+                .ok()?
+                .split(';')
+                .filter_map(|item| {
+                    let (entry, n) = item.split_once(',')?;
+                    Some((entry.trim().parse().ok()?, n.trim().parse().ok()?))
+                })
+                .collect::<Vec<_>>();
+            (!list.is_empty()).then_some(list)
+        })
+        .clone()
 }
 
 /// 附件和选区用的识别引擎：设置里选的那一个。
@@ -1928,7 +1996,7 @@ impl Render for ChatPage {
                 list = list.child(self.render_entry(index, entry, cx));
             }
         }
-        let composer = self.render_composer(window, cx);
+        let composer = self.render_composer(cx);
 
         // 新消息到了就滚到最底下
         if std::mem::take(&mut self.follow_tail) {

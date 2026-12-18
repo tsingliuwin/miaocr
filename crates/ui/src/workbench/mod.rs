@@ -23,7 +23,7 @@ pub(crate) use audio::{
     status_chips, track_file_drops, waveform, AudioHost, AudioPlayer, WAVE_BUCKETS, FileDrop,
     ParamPick,
 };
-pub(crate) use media::{audio_card, file_card, image_card};
+pub(crate) use media::{audio_card, file_card, image_card, CardAction, CardSide, HoverBar};
 
 /// 页面顶部的标题行：左边是标题和说明，右边放这个页面的主要操作。
 ///
