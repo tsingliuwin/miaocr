@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use std::cell::Cell;
 
 use agent::{Artifact, ArtifactKind};
 use audio::Pcm;
@@ -30,6 +31,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _};
@@ -120,6 +122,191 @@ enum Preview {
     Audio { pcm: Arc<Pcm>, peaks: Arc<Vec<f32>> },
 }
 
+/// 图片预览里放大用的整张图，最长边不超过这么多像素（再大的图缩到这个尺寸：放大了看得清，也占不了太多内存）。
+const PREVIEW_MAX_EDGE: u32 = 4096;
+/// 图片预览每滚一格、每点一次按钮放大或缩小的倍数；相对「适应窗口」最多放到这么大。
+const ZOOM_STEP: f32 = 1.25;
+const MAX_ZOOM: f32 = 8.;
+/// 沉浸式预览里图离窗口各边的距离（逻辑像素）：顶上那一行放文件名，底下要给浮着的操作条让位。
+const PREVIEW_SIDE: f32 = 24.;
+const PREVIEW_TOP: f32 = 48.;
+const PREVIEW_BOTTOM: f32 = 96.;
+/// 预览的操作条离窗口底边的距离（逻辑像素）
+const TOOLBAR_BOTTOM: f32 = 20.;
+
+/// 图片预览里图和视口（显示图的那一块）的大小。只看图片尺寸、能占的最大范围和缩放的倍数，
+/// 和界面无关（逻辑像素的数值，画的时候才包成像素）。
+#[derive(Clone, Copy)]
+struct PreviewGeometry {
+    /// 让图完整放进最大范围的倍数（不超过 1：本来就不大的图按原尺寸显示）
+    fit: f32,
+    /// 图实际显示的比例（相对原始像素）
+    scale: f32,
+    /// 图的大小
+    w: f32,
+    h: f32,
+    /// 视口的大小：没放大时就是图的大小，图超过最大范围以后固定成最大范围
+    frame_w: f32,
+    frame_h: f32,
+}
+
+impl PreviewGeometry {
+    /// `band` 是图能占的那一块（[`preview_band`]），`zoom` 是相对「适应窗口」的倍数。
+    fn new(width: u32, height: u32, band: Bounds<f32>, zoom: f32) -> Self {
+        let (max_w, max_h) = (band.size.width, band.size.height);
+        let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+        let fit = (max_w / width).min(max_h / height).min(1.0);
+        let scale = fit * zoom;
+        let (w, h) = (width * scale, height * scale);
+        let (frame_w, frame_h) = (w.min(max_w), h.min(max_h));
+        Self {
+            fit,
+            scale,
+            w,
+            h,
+            frame_w,
+            frame_h,
+        }
+    }
+
+    /// 视口在窗口里的左上角。视口在那一块里是居中的，中心（`centre`）不随它的大小变，
+    /// 大小一变左上角就往反方向挪。
+    fn origin(&self, centre: Point<f32>) -> Point<f32> {
+        point(
+            centre.x - self.frame_w / 2.,
+            centre.y - self.frame_h / 2.,
+        )
+    }
+}
+
+/// 图片预览的缩放状态。`scale` 是相对「适应窗口」的倍数（1 就是完整显示），`offset` 是图相对
+/// 视口（显示图的那一块）左上角的偏移。
+struct ImageZoom {
+    scale: f32,
+    /// 逻辑像素
+    offset: Point<f32>,
+    /// 拖动中：按下时的鼠标位置和那时的偏移
+    dragging: Option<(Point<Pixels>, Point<f32>)>,
+}
+
+impl Default for ImageZoom {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            offset: point(0., 0.),
+            dragging: None,
+        }
+    }
+}
+
+impl ImageZoom {
+    /// 缩放到相对「适应窗口」的 `zoom` 倍。`anchor` 是窗口里的一个点，它底下的内容缩放前后不动
+    /// （滚轮缩放时是鼠标的位置；图还没超出视口的方向挪不了，那个方向只能跟着视口走）；
+    /// `None` 就以视口的中心为中心。`before` / `after` 是缩放前后的 [`PreviewGeometry`]，
+    /// `centre` 是视口的中心在窗口里的位置。
+    fn zoom_to(
+        &mut self,
+        zoom: f32,
+        before: &PreviewGeometry,
+        after: &PreviewGeometry,
+        centre: Point<f32>,
+        anchor: Option<Point<f32>>,
+    ) {
+        let ratio = after.scale / before.scale;
+        let (content, anchor) = match anchor {
+            // 鼠标底下的内容（按缩放前的显示大小量）离图的左上角多远；缩放后它还在窗口里原来的位置
+            Some(anchor) => {
+                let content = anchor - before.origin(centre) - self.offset;
+                (content, anchor - after.origin(centre))
+            }
+            // 视口的中心在窗口里不挪：缩放前后都是视口的正中
+            None => {
+                let anchor = point(before.frame_w / 2., before.frame_h / 2.);
+                (anchor - self.offset, point(after.frame_w / 2., after.frame_h / 2.))
+            }
+        };
+        self.offset = anchor - content * ratio;
+        self.scale = zoom.clamp(1.0, MAX_ZOOM);
+        self.settle(after);
+    }
+
+    /// 把偏移收进现在这个大小下画得出来的范围（见 [`place`]），免得下一次缩放从画不出来的位置算起。
+    fn settle(&mut self, geometry: &PreviewGeometry) {
+        self.offset = point(
+            place(self.offset.x, geometry.w, geometry.frame_w),
+            place(self.offset.y, geometry.h, geometry.frame_h),
+        );
+    }
+}
+
+/// 图在视口里的位置（由想放的位置 `offset` 收而来）：图比视口大的方向可以移动，但不会把图整个
+/// 移出视口；图和视口一样大的方向不动。视口不会比图大（[`PreviewGeometry`]）。
+fn place(offset: f32, image: f32, frame: f32) -> f32 {
+    if image > frame {
+        offset.max(frame - image).min(0.)
+    } else {
+        0.
+    }
+}
+
+/// 像素坐标换成普通的数（逻辑像素），缩放和平移的换算都用普通的数做。
+fn plain(position: Point<Pixels>) -> Point<f32> {
+    point(position.x.into(), position.y.into())
+}
+
+/// 图在预览里最大能占的那一块（逻辑像素）：窗口里居中的一块，左右离窗口边 [`PREVIEW_SIDE`]，
+/// 顶上留 [`PREVIEW_TOP`] 放文件名、底下留 [`PREVIEW_BOTTOM`] 放操作条。
+fn preview_band(width: f32, height: f32) -> Bounds<f32> {
+    let w = (width - PREVIEW_SIDE * 2.).clamp(240., 1600.);
+    // 窗口特别高时这一块不再跟着长，上下多出来的平分
+    let h = (height - PREVIEW_TOP - PREVIEW_BOTTOM).clamp(160., 1200.);
+    let spare = (height - PREVIEW_TOP - PREVIEW_BOTTOM - h).max(0.) / 2.;
+    Bounds {
+        origin: point((width - w) / 2., PREVIEW_TOP + spare),
+        size: size(w, h),
+    }
+}
+
+/// [`preview_band`] 按当前窗口算出来的那一份。
+fn preview_band_of(window: &Window) -> Bounds<f32> {
+    let viewport = window.viewport_size();
+    preview_band(f32::from(viewport.width), f32::from(viewport.height))
+}
+
+/// 预览操作条里分组之间那道细细的分隔线。
+fn preview_divider(color: Hsla) -> Div {
+    div().flex_none().h_4().w_px().mx_1().bg(color)
+}
+
+/// 预览画的时候要的几何（逻辑像素的数值，画的时候才包成像素）。
+struct PreviewLayout {
+    geometry: PreviewGeometry,
+    /// 视口在窗口里的位置
+    left: f32,
+    top: f32,
+    /// 图在视口里的位置
+    x: f32,
+    y: f32,
+}
+
+/// 图片预览（点了对话里的图片打开）：盖住整个窗口的一层，图在正中，操作在底下浮着。
+/// 放大用的整张图在后台解码，解码好之前先显示卡片上的缩略图。
+struct ImagePreview {
+    /// 预览这一层的焦点：打开时焦点挪过来，按键不再落到输入框，Esc 在这一层关掉预览
+    focus: FocusHandle,
+    /// 打开预览之前焦点在哪一处，关掉时还回去
+    resume_focus: Option<FocusHandle>,
+    path: PathBuf,
+    name: String,
+    width: u32,
+    height: u32,
+    thumb: Option<Arc<RenderImage>>,
+    full: Option<Arc<RenderImage>>,
+    zoom: ImageZoom,
+    /// 视口的中心在窗口里的位置，缩放时换算用（视口居中，中心不随它的大小变）。每次重画时由画布记下来
+    centre: Rc<Cell<Point<Pixels>>>,
+}
+
 /// 播放出错的那类浮出通知：同一种只留一条。
 struct PlayError;
 
@@ -165,6 +352,8 @@ pub struct ChatPage {
     preparing: bool,
     /// 鼠标正停在哪一张卡片上（消息序号，产出序号）：停着时卡片外侧才出现操作区。
     hovered_card: Option<(usize, usize)>,
+    /// 开着的图片预览（点了对话里的图片打开）。
+    preview: Option<ImagePreview>,
 }
 
 impl AudioHost for ChatPage {
@@ -223,6 +412,7 @@ impl ChatPage {
             capturing: false,
             preparing: false,
             hovered_card: None,
+            preview: None,
         };
         page.restore(cx);
         cx.spawn(async move |this, cx| loop {
@@ -941,17 +1131,17 @@ impl ChatPage {
         .detach();
     }
 
-    fn artifact_path(&self, entry: usize, artifact: usize) -> Option<PathBuf> {
+    fn artifact(&self, entry: usize, artifact: usize) -> Option<&Artifact> {
         match self.entries.get(entry)? {
-            Entry::Tool { artifacts, .. } => artifacts
-                .get(artifact)
-                .map(|artifact| artifact.path.clone()),
+            Entry::Tool { artifacts, .. } => artifacts.get(artifact),
             // 用户消息带的附件（截图、选区的画面……）排在同一条消息里
-            Entry::User { attachments, .. } => attachments
-                .get(artifact)
-                .map(|attachment| attachment.artifact.path.clone()),
+            Entry::User { attachments, .. } => attachments.get(artifact).map(|attachment| &attachment.artifact),
             _ => None,
         }
+    }
+
+    fn artifact_path(&self, entry: usize, artifact: usize) -> Option<PathBuf> {
+        self.artifact(entry, artifact).map(|artifact| artifact.path.clone())
     }
 
     /// 用系统默认的程序打开产出文件：只有文件卡（含视频）用，音频和图片在对话里直接放、直接看。
@@ -964,7 +1154,7 @@ impl ChatPage {
     /// 在系统的文件管理器里显示产出文件（所在的文件夹）。
     fn reveal_artifact(&mut self, entry: usize, artifact: usize, cx: &mut Context<Self>) {
         if let Some(path) = self.artifact_path(entry, artifact) {
-            cx.reveal_path(&path);
+            crate::images::reveal_path(&path, cx);
         }
     }
 
@@ -1026,13 +1216,14 @@ impl ChatPage {
                     Some(Preview::Image(preview)) => Some(Arc::clone(preview)),
                     _ => None,
                 };
-                // 图片的说明（选区的尺寸、文件名）悬停时出现在操作区里
+                // 图片的说明（选区的尺寸、文件名）悬停时出现在操作区里；点图片本身打开预览
                 image_card(
                     id,
                     artifact.width.unwrap_or(4),
                     artifact.height.unwrap_or(3),
                     preview,
                     Some(self.hover_bar(entry, n, side, Some(artifact.label.clone()), cx)),
+                    Some(Rc::new(cx.listener(move |this, _ev, window, cx| this.open_preview(entry, n, window, cx)))),
                     cx,
                 )
             }
@@ -1085,6 +1276,424 @@ impl ChatPage {
             }],
             info,
         }
+    }
+
+    // ── 图片预览 ───────────────────────────────────────────────────────────
+
+    /// 点了对话里的图片：打开预览。预览是盖住整个窗口的一层（[`Self::render_preview_layer`]），
+    /// 这里只登记数据并把焦点挪过去，那一层由外壳在最后画。
+    fn open_preview(&mut self, entry: usize, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(artifact) = self.artifact(entry, n) else {
+            return;
+        };
+        let (path, width, height) = (artifact.path.clone(), artifact.width.unwrap_or(4), artifact.height.unwrap_or(3));
+        let name = file_name(&path);
+        let thumb = match self.previews.get(&path) {
+            Some(Preview::Image(thumb)) => Some(Arc::clone(thumb)),
+            _ => None,
+        };
+        // 已经开着一张（换图）：焦点原本在哪的那份记录接着用
+        let (focus, resume_focus) = match self.preview.take() {
+            Some(old) => (old.focus, old.resume_focus),
+            None => {
+                let (resume_focus, focus) = (window.focused(cx), cx.focus_handle());
+                focus.focus(window, cx);
+                (focus, resume_focus)
+            }
+        };
+        self.preview = Some(ImagePreview {
+            focus,
+            resume_focus,
+            path: path.clone(),
+            name,
+            width,
+            height,
+            thumb,
+            full: None,
+            zoom: ImageZoom::default(),
+            centre: Rc::new(Cell::new(point(px(0.), px(0.)))),
+        });
+        self.load_full_preview(path, cx);
+        // 外壳靠 `preview_open` 决定要不要画这一层
+        cx.notify();
+    }
+
+    /// 关掉预览，焦点还给打开它之前的那一处。
+    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take() {
+            match preview.resume_focus {
+                Some(handle) => window.focus(&handle, cx),
+                None => window.blur(cx),
+            }
+            cx.notify();
+        }
+    }
+
+    /// 把预览要用的整张图在后台解码好，换掉预览里的缩略图。预览已经关了、或者换了一张，就丢弃。
+    fn load_full_preview(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let load_path = path.clone();
+        let task = cx.background_spawn(async move {
+            crate::images::load_image(&load_path)
+                .ok()
+                .map(|image| crate::images::render_image_visible(&image, PREVIEW_MAX_EDGE))
+        });
+        cx.spawn(async move |this, cx| {
+            let full = task.await;
+            let _ = this.update(cx, |page, cx| {
+                if let Some(preview) = page.preview.as_mut() {
+                    if preview.path == path && full.is_some() {
+                        preview.full = full;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 预览现在的缩放（相对「适应窗口」的倍数）；预览没开着时是 1。
+    fn preview_zoom(&self) -> f32 {
+        self.preview
+            .as_ref()
+            .map_or(1.0, |preview| preview.zoom.scale)
+    }
+
+    /// 预览放大 / 缩小到相对「适应窗口」的 `zoom` 倍。`anchor` 是窗口里要保持不动的点
+    /// （滚轮缩放时是鼠标的位置），`None` 就以视口的中心为中心。
+    fn zoom_preview(
+        &mut self,
+        zoom: f32,
+        anchor: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.preview.as_mut() else {
+            return;
+        };
+        let zoom = zoom.clamp(1.0, MAX_ZOOM);
+        let band = preview_band_of(window);
+        let before = PreviewGeometry::new(preview.width, preview.height, band, preview.zoom.scale);
+        let after = PreviewGeometry::new(preview.width, preview.height, band, zoom);
+        preview.zoom.zoom_to(zoom, &before, &after, plain(preview.centre.get()), anchor.map(plain));
+        cx.notify();
+    }
+
+    /// 预览回到「适应窗口」：完整显示，居中。
+    fn fit_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.as_mut() {
+            preview.zoom = ImageZoom::default();
+            cx.notify();
+        }
+    }
+
+    /// 预览按「实际大小」显示：一个像素对一个像素（以视口的中心为中心）。
+    fn actual_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        let fit = PreviewGeometry::new(preview.width, preview.height, preview_band_of(window), 1.0).fit;
+        self.zoom_preview(1.0 / fit, None, window, cx);
+    }
+
+    /// 预览画的时候要的几何（逻辑像素的数值，画的时候才包成像素）。
+    fn preview_layout(&self, window: &Window) -> Option<PreviewLayout> {
+        let preview = self.preview.as_ref()?;
+        let band = preview_band_of(window);
+        let geometry = PreviewGeometry::new(preview.width, preview.height, band, preview.zoom.scale);
+        // 视口在那一块里居中
+        Some(PreviewLayout {
+            left: band.origin.x + (band.size.width - geometry.frame_w) / 2.,
+            top: band.origin.y + (band.size.height - geometry.frame_h) / 2.,
+            x: place(preview.zoom.offset.x, geometry.w, geometry.frame_w),
+            y: place(preview.zoom.offset.y, geometry.h, geometry.frame_h),
+            geometry,
+        })
+    }
+
+    /// 图片预览开着（外壳据此在最后画那一层）。
+    pub(crate) fn preview_open(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// 预览这一层：铺满整个窗口的遮罩，文件名在顶上居中，图在正中，操作条浮在底下居中，没有弹窗的边框。
+    /// 由外壳在最后画（对话页自己那一块盖不住标题栏和侧栏）。
+    pub(crate) fn render_preview_layer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(preview) = self.preview.as_ref() else {
+            return div().into_any_element();
+        };
+        let focus = preview.focus.clone();
+        let caption = format!("{} · {}×{}", preview.name, preview.width, preview.height);
+        // 遮罩照原来的深浅：预览原来是组件的弹窗，组件那一层自己铺一层 overlay，我们再铺一层，是两层叠出来的
+        let mask = theme.overlay.alpha(1. - (1. - theme.overlay.a) * (1. - theme.overlay.a));
+        div()
+            .id("chat-preview-layer")
+            .absolute()
+            .inset_0()
+            // 盖住的那部分收不到鼠标事件：滚轮、点击、悬停都停在这一层
+            .occlude()
+            // 焦点挪到这一层：按键不再落到输入框，Esc 在这里关掉预览
+            .track_focus(&focus)
+            .bg(mask)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.close_preview(window, cx);
+                }
+            }))
+            // 点在遮罩上就关掉；图和操作条会拦下自己那一份，不会冒泡到这里
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| this.close_preview(window, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(14.))
+                    .left_0()
+                    .right_0()
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme.foreground.opacity(0.7))
+                    .child(caption),
+            )
+            .child(self.render_preview_view(window, cx))
+            .child(self.render_preview_toolbar(window, cx))
+            .into_any_element()
+    }
+
+    /// 预览里的画面：视口和图，带着缩放、拖动的监听器。
+    fn render_preview_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let (Some(layout), Some(preview)) = (self.preview_layout(window), self.preview.as_ref()) else {
+            return div().into_any_element();
+        };
+        // 整张图解码好之前先放卡片上的缩略图（放大了会糊一下）
+        let image = preview.full.clone().or_else(|| preview.thumb.clone());
+        let centre = Rc::clone(&preview.centre);
+        let geometry = layout.geometry;
+        let picture: AnyElement = match image {
+            Some(image) => img(image)
+                .absolute()
+                .left(px(layout.x))
+                .top(px(layout.y))
+                .w(px(geometry.w))
+                .h(px(geometry.h))
+                .object_fit(ObjectFit::Fill)
+                .into_any_element(),
+            None => div()
+                .absolute()
+                .left(px(layout.x))
+                .top(px(layout.y))
+                .w(px(geometry.w))
+                .h(px(geometry.h))
+                .bg(theme.muted)
+                .into_any_element(),
+        };
+        // 视口的中心在窗口里的位置：缩放时换算用，每帧由这块画布记下来
+        let measure = canvas(
+            move |bounds, _window, _cx| centre.set(bounds.center()),
+            |_bounds, _origin, _window, _cx| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .id("chat-preview-view")
+            .absolute()
+            .left(px(layout.left))
+            .top(px(layout.top))
+            .w(px(geometry.frame_w))
+            .h(px(geometry.frame_h))
+            .overflow_hidden()
+            .rounded_md()
+            // 图浮在遮罩上：一层淡淡的影子把它衬起来
+            .when(theme.shadow, |this| {
+                this.shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 0.22),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(-4.),
+                    inset: false,
+                }])
+            })
+            .child(measure)
+            .child(picture)
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                // 滚轮一格算一步，细碎的滚动（高分辨率滚轮、触控板）按比例算
+                let steps = wheel_notches(event.delta);
+                if steps == 0.0 {
+                    return;
+                }
+                this.zoom_preview(
+                    this.preview_zoom() * ZOOM_STEP.powf(steps),
+                    Some(event.position),
+                    window,
+                    cx,
+                );
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    // 按在图上不算「点了遮罩」
+                    cx.stop_propagation();
+                    let Some(preview) = this.preview.as_mut() else {
+                        return;
+                    };
+                    if event.click_count >= 2 {
+                        // 双击回到完整显示
+                        preview.zoom = ImageZoom::default();
+                    } else {
+                        preview.zoom.dragging = Some((event.position, preview.zoom.offset));
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if let Some(preview) = this.preview.as_mut() {
+                        preview.zoom.dragging = None;
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let Some(preview) = this.preview.as_mut() else {
+                    return;
+                };
+                let Some((start, offset)) = preview.zoom.dragging else {
+                    return;
+                };
+                // 按键在别处松开了：拖动到此为止
+                if event.pressed_button != Some(MouseButton::Left) {
+                    preview.zoom.dragging = None;
+                    return;
+                }
+                preview.zoom.offset = offset + plain(event.position - start);
+                // 拖到头以后记下的偏移也停在头那儿
+                preview.zoom.settle(&PreviewGeometry::new(
+                    preview.width,
+                    preview.height,
+                    preview_band_of(window),
+                    preview.zoom.scale,
+                ));
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// 预览底下浮着的操作条，上面只放图标（名字在提示里）：缩小 / 比例 / 放大、适应窗口、实际大小、
+    /// 打开所在文件夹、关闭。
+    fn render_preview_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(layout) = self.preview_layout(window) else {
+            return div().into_any_element();
+        };
+        let at_fit = (self.preview_zoom() - 1.0).abs() < 0.001;
+        let at_actual = (layout.geometry.scale - 1.0).abs() < 0.001;
+        let shown = format!("{}%", (layout.geometry.scale * 100.).round());
+        let reveal_path = self.preview.as_ref().map(|preview| preview.path.clone());
+        let bar = h_flex()
+            .id("chat-preview-bar")
+            .items_center()
+            .gap_0p5()
+            .p_1()
+            .rounded_full()
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            // 操作条上的按下和松开不冒泡：冒到遮罩上会被当成「点了外面」。监听器只挂在操作条自己身上，
+            // 不挂在底下那条通栏的定位容器上，操作条两边的遮罩照样点得下去
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
+            .when(theme.shadow, |this| {
+                this.shadow(vec![BoxShadow {
+                    color: hsla(0., 0., 0., 0.16),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(18.),
+                    spread_radius: px(-2.),
+                    inset: false,
+                }])
+            })
+            .child(
+                Button::new("chat-preview-zoom-out")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::ZoomOut)
+                    .tooltip("缩小")
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        this.zoom_preview(this.preview_zoom() / ZOOM_STEP, None, window, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(shown),
+            )
+            .child(
+                Button::new("chat-preview-zoom-in")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::ZoomIn)
+                    .tooltip("放大")
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        this.zoom_preview(this.preview_zoom() * ZOOM_STEP, None, window, cx)
+                    })),
+            )
+            .child(preview_divider(theme.border))
+            .child(
+                Button::new("chat-preview-fit")
+                    .ghost()
+                    .compact()
+                    // 操作条上只放图标，名字放在提示里
+                    .icon(IconName::Maximize)
+                    .tooltip("适应窗口")
+                    .disabled(at_fit)
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| this.fit_preview(cx))),
+            )
+            .child(
+                Button::new("chat-preview-actual")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Ratio)
+                    .tooltip("实际大小（100%）")
+                    // 图本来就不超过最大范围时，适应窗口就是实际大小
+                    .disabled(layout.geometry.fit >= 1.0 || at_actual)
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| {
+                        this.actual_preview(window, cx)
+                    })),
+            )
+            .child(preview_divider(theme.border))
+            .child(
+                Button::new("chat-preview-reveal")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::FolderOpen)
+                    .tooltip("打开所在文件夹")
+                    .on_click(move |_event, _window, cx| {
+                        if let Some(path) = &reveal_path {
+                            crate::images::reveal_path(path, cx);
+                        }
+                    }),
+            )
+            .child(
+                Button::new("chat-preview-close")
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Close)
+                    .tooltip("关闭（Esc）")
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, window, cx| this.close_preview(window, cx))),
+            );
+        div()
+            .absolute()
+            .bottom(px(TOOLBAR_BOTTOM))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(bar)
+            .into_any_element()
     }
 
     // ── 渲染 ────────────────────────────────────────────────────────────────
@@ -1225,11 +1834,18 @@ impl ChatPage {
                     .into_any_element()
             }
             Entry::Tool { name, detail, state, artifacts } => {
-                let (icon, color, label) = match state {
-                    ToolState::Running => (IconName::Wrench, theme.primary, "调用中"),
-                    ToolState::Done => (IconName::CircleCheck, theme.success, "完成"),
-                    ToolState::Failed => (IconName::CircleX, theme.danger, "失败"),
-                    ToolState::Stopped => (IconName::Ban, theme.muted_foreground, "已停止"),
+                // 状态只用行首的图标表示：完成是对勾、失败是叉、已停止是禁止符、调用中是转圈的加载图标；
+                // 行尾不再写状态字，整行也不画边框
+                let (icon, color) = match state {
+                    ToolState::Running => (None, theme.primary),
+                    ToolState::Done => (Some(IconName::CircleCheck), theme.success),
+                    ToolState::Failed => (Some(IconName::CircleX), theme.danger),
+                    ToolState::Stopped => (Some(IconName::Ban), theme.muted_foreground),
+                };
+                // 加载图标和状态图标一样大，状态变了后面的文字不挪
+                let mark: AnyElement = match icon {
+                    Some(icon) => Icon::new(icon).size_3p5().text_color(color).into_any_element(),
+                    None => Spinner::new().with_size(px(14.)).color(color).into_any_element(),
                 };
                 let chip = h_flex()
                     .max_w_full()
@@ -1237,17 +1853,14 @@ impl ChatPage {
                     .px_3()
                     .py_1p5()
                     .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(Icon::new(icon).size_3p5().text_color(color))
+                    .child(mark)
                     .child(div().flex_none().text_color(theme.foreground).child(tool_label(name)))
                     .child(div().flex_1().min_w_0().truncate().child(match detail.trim() {
                         "" => String::new(),
                         detail => format!("· {detail}"),
                     }))
-                    .child(div().flex_none().text_color(color).child(label))
                     .into_any_element();
                 if artifacts.is_empty() {
                     return chip;
@@ -1550,6 +2163,22 @@ fn forced_hover() -> Option<Vec<(usize, usize)>> {
             (!list.is_empty()).then_some(list)
         })
         .clone()
+}
+
+/// 一次滚动事件相当于滚轮滚了几格：Windows 按行算（一格是系统的「每格行数」，默认 3 行），
+/// 别的平台可能直接给像素。
+fn wheel_notches(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(lines) => lines.y / 3.0,
+        ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 120.0,
+    }
+}
+
+/// 文件名（没有文件名时就写整个路径），预览顶上那一行用。
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// 附件和选区用的识别引擎：设置里选的那一个。
@@ -1932,6 +2561,118 @@ mod tests {
         }
         assert!(matches!(&entries[1], Entry::Assistant { text, pending: false } if text == "第一份是一张截图。"));
         let _ = std::fs::remove_file(&keep);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    // 不能 `use super::*`，原因见 tests 模块
+    use super::{preview_band, ImageZoom, PreviewGeometry, MAX_ZOOM, ZOOM_STEP};
+    use gpui_kit::{point, size, Bounds};
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    /// 测试用的一块范围：左上角在原点，988×776
+    fn band() -> Bounds<f32> {
+        Bounds {
+            origin: point(0., 0.),
+            size: size(988., 776.),
+        }
+    }
+
+    /// 图能占的那一块：左右离窗口边一样远，顶上给文件名、底下给操作条留位；窗口特别高时上下平分多出来的
+    #[test]
+    fn band_leaves_room_for_the_caption_and_the_toolbar() {
+        let area = preview_band(1084., 992.);
+        assert!(close(area.origin.x, 24.) && close(area.size.width, 1036.));
+        assert!(close(area.origin.y, 48.) && close(area.size.height, 848.));
+
+        let tall = preview_band(1084., 1600.);
+        assert!(close(tall.size.height, 1200.));
+        // 多出来的 (1600 - 48 - 96 - 1200) / 2 = 128 平分到上下
+        assert!(close(tall.origin.y, 48. + 128.));
+    }
+
+    /// 窗口里 `at` 这个点底下是图的哪一点（原始像素）
+    fn content_at(
+        at: gpui_kit::Point<f32>,
+        geometry: &PreviewGeometry,
+        zoom: &ImageZoom,
+        centre: gpui_kit::Point<f32>,
+    ) -> gpui_kit::Point<f32> {
+        (at - geometry.origin(centre) - zoom.offset) / geometry.scale
+    }
+
+    /// 视口跟着图的大小长，长到最大范围就不再变；本来就不大的图按原尺寸显示
+    #[test]
+    fn frame_follows_the_image_up_to_the_largest_area() {
+        let shown = PreviewGeometry::new(1600, 1000, band(), 1.0);
+        assert!(close(shown.fit, 0.6175));
+        assert!(close(shown.frame_w, 988.) && close(shown.frame_h, 617.5));
+
+        let zoomed = PreviewGeometry::new(1600, 1000, band(), 4.0);
+        assert!(close(zoomed.frame_w, 988.) && close(zoomed.frame_h, 776.));
+        assert!(zoomed.w > zoomed.frame_w && zoomed.h > zoomed.frame_h);
+
+        let small = PreviewGeometry::new(480, 320, band(), 2.0);
+        assert!(close(small.fit, 1.0));
+        assert!(close(small.frame_w, 960.) && close(small.frame_h, 640.));
+    }
+
+    /// 滚轮缩放时鼠标底下的内容不动：图比视口大以后，两个方向都准
+    #[test]
+    fn zoom_keeps_the_content_under_the_mouse() {
+        let centre = point(542., 490.);
+        let mouse = point(800., 300.);
+        let mut zoom = ImageZoom {
+            scale: 4.0,
+            ..ImageZoom::default()
+        };
+        let mut before = PreviewGeometry::new(1600, 1000, band(), zoom.scale);
+        let mut was = content_at(mouse, &before, &zoom, centre);
+        for _ in 0..3 {
+            let after = PreviewGeometry::new(1600, 1000, band(), zoom.scale * ZOOM_STEP);
+            zoom.zoom_to(zoom.scale * ZOOM_STEP, &before, &after, centre, Some(mouse));
+            let now = content_at(mouse, &after, &zoom, centre);
+            assert!(close(was.x, now.x) && close(was.y, now.y), "{was:?} -> {now:?}");
+            was = now;
+            before = after;
+        }
+    }
+
+    /// 图还没超出视口的方向挪不了：那个方向的偏移停在能画出来的位置，下一次缩放才不会算歪
+    #[test]
+    fn zoom_stays_inside_while_the_image_fits_the_frame() {
+        let centre = point(542., 490.);
+        let mouse = point(800., 300.);
+        let before = PreviewGeometry::new(1600, 1000, band(), 1.0);
+        let after = PreviewGeometry::new(1600, 1000, band(), ZOOM_STEP);
+        let mut zoom = ImageZoom::default();
+        zoom.zoom_to(ZOOM_STEP, &before, &after, centre, Some(mouse));
+        // 77%：左右已经超出视口，上下正好一样高
+        assert!(after.w > after.frame_w && close(after.h, after.frame_h));
+        assert!(close(zoom.offset.y, 0.));
+        assert!((after.frame_w - after.w..=0.).contains(&zoom.offset.x));
+    }
+
+    /// 点按钮缩放以视口的中心为中心，倍数到上限为止
+    #[test]
+    fn zoom_by_button_keeps_the_view_centre_and_is_capped() {
+        let centre = point(542., 490.);
+        let mut zoom = ImageZoom::default();
+        for _ in 0..40 {
+            let before = PreviewGeometry::new(1600, 1000, band(), zoom.scale);
+            // 和页面上一样先把目标倍数收到上限里
+            let target = (zoom.scale * ZOOM_STEP).clamp(1.0, MAX_ZOOM);
+            let after = PreviewGeometry::new(1600, 1000, band(), target);
+            zoom.zoom_to(target, &before, &after, centre, None);
+            // 视口的正中始终是图的正中
+            let middle = content_at(centre, &after, &zoom, centre);
+            assert!(close(middle.x, 800.) && close(middle.y, 500.), "{middle:?}");
+        }
+        assert!(close(zoom.scale, MAX_ZOOM));
     }
 }
 

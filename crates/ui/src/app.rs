@@ -12,6 +12,7 @@ use gpui_kit::component::sidebar::{
 };
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::component::{Collapsible, Icon, TitleBar, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use smol::Timer;
 
@@ -657,11 +658,13 @@ impl Drop for AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(cx.theme().background)
+            .relative()
+            .bg(theme.background)
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -673,6 +676,12 @@ impl Render for AppShell {
                     .child(self.render_sidebar(cx))
                     .child(div().flex_1().min_w_0().h_full().child(self.render_route())),
             )
+            // 首页的图片预览是盖住整个窗口的一层（标题栏和侧栏也在内），对话页自己那一块盖不住它们，
+            // 所以由外壳在最后铺。这一层收走鼠标和按键，下面的页面照常画着但碰不到
+            .when(self.chat.read(cx).preview_open(), |this| {
+                let layer = self.chat.update(cx, |page, cx| page.render_preview_layer(window, cx));
+                this.child(layer)
+            })
     }
 }
 

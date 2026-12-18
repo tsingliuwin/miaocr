@@ -203,11 +203,15 @@ pub fn save_png(img: &DynamicImage, path: &Path) -> Result<()> {
         .with_context(|| format!("无法写入 {}", path.display()))
 }
 
-/// 在系统文件管理器里显示这个文件或目录。
+/// 在系统文件管理器里显示这个文件或目录。调试开关 `MIAOCR_NO_REVEAL=1` 时什么都不做
+/// （脚本验证对话里的「所在文件夹」时免得真的在用户屏幕上弹出资源管理器）。
 pub fn reveal_path(path: &Path, cx: &App) {
-    if path.exists() {
-        cx.reveal_path(path);
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    let disabled = *DISABLED.get_or_init(|| std::env::var_os("MIAOCR_NO_REVEAL").is_some());
+    if disabled || !path.exists() {
+        return;
     }
+    cx.reveal_path(path);
 }
 
 #[cfg(test)]

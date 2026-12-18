@@ -598,6 +598,7 @@ impl AssetsPage {
                         *height,
                         Some(Arc::clone(image)),
                         None,
+                        None,
                         cx,
                     ))
                     .child(

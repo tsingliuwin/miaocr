@@ -128,9 +128,9 @@ fn hover_row(id: String, bar: &HoverBar, card: AnyElement, cx: &App) -> AnyEleme
     .into_any_element()
 }
 
-/// 音频卡：播放 / 暂停 + 波形 + 时间，卡片直接放，不调用系统的播放器。
-/// 传了 `bar` 的话卡片外侧有悬停才出现的操作区（[`HoverBar`]）；资产库的预览不传，
-/// 那一页自己的「打开 / 所在文件夹」在页头上。
+/// 音频卡：播放 / 暂停 + 波形 + 时间，卡片直接放，不调用系统的播放器；不画边框，
+/// 用一层底色衬出来。传了 `bar` 的话卡片外侧有悬停才出现的操作区（[`HoverBar`]）；
+/// 资产库的预览不传，那一页自己的「打开 / 所在文件夹」在页头上。
 ///
 /// `peaks` 是波形，还没解码好时是 `None`（先画一条占位，播放按钮也先不可点）；
 /// `playing` 表示这条正在放，`position` 是它已经播到的秒数。
@@ -151,7 +151,8 @@ pub(crate) fn audio_card(
     let played = playing.then(|| (position / seconds.max(0.01)) as f32);
     let body: AnyElement = match peaks {
         Some(peaks) => waveform_with_height(peaks, played, px(28.), cx),
-        None => div().h(px(28.)).rounded_full().bg(theme.muted).into_any_element(),
+        // 卡片自己有底色了，占位条要用另一种灰才看得见
+        None => div().h(px(28.)).rounded_full().bg(theme.muted_foreground.opacity(0.3)).into_any_element(),
     };
     let card = h_flex()
         // 卡片连同操作区是按内容排宽度的，卡片自己定宽（最宽 420）
@@ -162,9 +163,8 @@ pub(crate) fn audio_card(
         .pl_2()
         .pr_3()
         .rounded_lg()
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
+        // 不画边框，用一层底色把卡片从页面里衬出来
+        .bg(theme.muted)
         .child(
             Button::new(SharedString::from(format!("{id}-play")))
                 .primary()
@@ -198,15 +198,17 @@ pub(crate) fn audio_card(
     }
 }
 
-/// 图片卡：缩略图，在对话里直接看，不调用系统的看图程序。解码好之前按真实比例留出一块占位，
-/// 图出来时卡片不会跳一下。传了 `bar` 的话，说明（选区的尺寸、文件名，`HoverBar::info`）
-/// 和操作都在悬停时出现在卡片外侧，图片下面不常驻文字。
+/// 图片卡：缩略图，在对话里直接看，不调用系统的看图程序；给了 `on_open` 的话点一下打开预览
+/// （资产库的预览不给，那一页只看缩略图）。解码好之前按真实比例留出一块占位，图出来时卡片不会跳一下。
+/// 传了 `bar` 的话，说明（选区的尺寸、文件名，`HoverBar::info`）和操作都在悬停时出现在卡片外侧，
+/// 图片下面不常驻文字。
 pub(crate) fn image_card(
     id: String,
     width: u32,
     height: u32,
     preview: Option<Arc<RenderImage>>,
     bar: Option<HoverBar>,
+    on_open: Option<Handler>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
@@ -241,8 +243,15 @@ pub(crate) fn image_card(
                 inset: false,
             }])
         })
-        .child(picture)
-        .into_any_element();
+        .child(picture);
+    let card: AnyElement = match on_open {
+        Some(on_open) => card
+            .id(SharedString::from(format!("{id}-open")))
+            .cursor_pointer()
+            .on_click(move |event, window, cx| on_open(event, window, cx))
+            .into_any_element(),
+        None => card.into_any_element(),
+    };
     match bar {
         Some(bar) => hover_row(id, &bar, card, cx),
         None => card,
