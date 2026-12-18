@@ -74,6 +74,7 @@ pub fn render(asm: &PromptAssembly) -> Result<String, PromptError> { /* 严格�
 |---|---|---|
 | `-100` | `agent:identity` | 固定开场身份，一句话 |
 | `0` | `agent:persona` | 一句话定位：模型 + 工作目录 + 职责 |
+| `99` | `agent:attachments` | 附件约定：用户消息里的 `[附件]` 清单给出文件路径，图片工具填 `image_path`、音频工具填 `audio_path`；`[选区]` 表示用户框了一块屏幕，可用 `ocr_read` 按坐标随时再读（2026-12-17 加） |
 | `100–199` | `tool:*` | 每个工具一节，写死用法/边界/陷阱 |
 | `200–299` | `mode:*` | 运行模式规则（observe / act / plan） |
 | `300+` | 预留 | 未来扩展 |

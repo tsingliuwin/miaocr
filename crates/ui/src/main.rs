@@ -71,6 +71,8 @@ fn main() {
         .filter(|text| !text.is_empty());
     let route = start_route(&args);
     let files = start_files(&args);
+    // --attach <路径>（可重复，调试用）：启动后把文件加到首页输入框的附件栏
+    let attach = files_after(&args, "--attach");
     tlog(&format!(
         "main: probe={probe} route={} files={}",
         route_label(&route),
@@ -199,6 +201,9 @@ fn main() {
                     if !start_files.is_empty() {
                         shell.update(cx, |shell, cx| shell.open_files(start_files.clone(), cx));
                     }
+                    if !attach.is_empty() {
+                        shell.update(cx, |shell, cx| shell.attach_files(attach.clone(), cx));
+                    }
                     if snip {
                         let shell = shell.clone();
                         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -267,9 +272,14 @@ fn open_settings_at_start(args: &[String]) -> bool {
 
 /// 命令行里的 `--open <路径>`（可重复）：启动后直接把这些文件交给能处理它们的页面。
 fn start_files(args: &[String]) -> Vec<std::path::PathBuf> {
+    files_after(args, "--open")
+}
+
+/// 命令行里跟在 `flag` 后面的路径（`--open`、`--attach` 都可重复）。
+fn files_after(args: &[String], flag: &str) -> Vec<std::path::PathBuf> {
     args.iter()
         .enumerate()
-        .filter(|(_, a)| a.as_str() == "--open")
+        .filter(|(_, a)| a.as_str() == flag)
         .filter_map(|(index, _)| args.get(index + 1))
         .map(std::path::PathBuf::from)
         .collect()

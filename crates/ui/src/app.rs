@@ -142,7 +142,7 @@ impl AppShell {
         let tts = cx.new(|cx| TtsPage::new(window, cx));
         let translate = cx.new(|cx| TranslatePage::new(jobs.clone(), window, cx));
         let live = cx.new(|cx| LiveCaptionPage::new(cx));
-        let chat = cx.new(|cx| ChatPage::new(window, cx));
+        let chat = cx.new(|cx| ChatPage::new(window, jobs.clone(), cx));
         let models = cx.new(|_| ModelsPage::new(settings.clone()));
         let assets = cx.new(|_| AssetsPage::new());
         let settings_page = cx.new(|cx| SettingsPage::new(window, settings.clone(), cx));
@@ -243,6 +243,11 @@ impl AppShell {
             self.route = route;
         }
         cx.notify();
+    }
+
+    /// 把文件加到首页输入框的附件栏（启动参数 `--attach` 用）。
+    pub(crate) fn attach_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.chat.update(cx, |page, cx| page.attach_paths(files, cx));
     }
 
     /// 把一组文件交给能处理它们的应用。图片优先交给当前所在的应用页

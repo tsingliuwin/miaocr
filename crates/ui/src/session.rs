@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! {"type":"meta","version":1,"id":"20261217-154102","created":"2026-12-17 15:41:02","model":"deepseek-chat"}
-//! {"type":"user","text":"把「你好」读出来"}
+//! {"type":"user","text":"这张图里写了什么","attachments":[{"kind":"image","path":"…","label":"截图-181520.png","width":1920,"height":1080,"bytes":3145728,"ocr":"…"}]}
+//! {"type":"region","region":[0,0,1280,720]}
 //! {"type":"tool_call","name":"app_tts","detail":"文字：你好"}
 //! {"type":"tool_result","name":"app_tts","state":"done","artifacts":[{"kind":"audio","path":"…","label":"音频 · 1.2 秒",…}]}
 //! {"type":"assistant","text":"读好了。"}
@@ -27,8 +28,13 @@ use llm::ChatMessage;
 use miaocr_cli::paths;
 use serde::{Deserialize, Serialize};
 
+use crate::agent_bridge::Attachment;
+
 /// 记录格式的版本；以后改了结构就加一。
 pub const VERSION: u32 = 1;
+
+/// 屏幕上的一块区域（物理像素）。
+pub type Region = (i32, i32, u32, u32);
 
 /// 会话文件里的一行。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,8 +47,15 @@ pub enum Record {
         created: String,
         model: String,
     },
-    /// 用户发的一句话。之后到回答之前是这个工具、那个工具的调用。
-    User { text: String },
+    /// 用户发的一句话和它带的附件（截图、选区的画面、图片、文件）。之后到回答之前是这个工具、那个工具的调用。
+    /// `attachments` 是后来加的，旧记录里没有它。
+    User {
+        text: String,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
+    },
+    /// 用户框选了屏幕上的一块区域（之后每条消息都带上它的当前内容），或者取消了选区。
+    Region { region: Option<Region> },
     ToolCall { name: String, detail: String },
     ToolResult {
         name: String,
@@ -108,6 +121,18 @@ pub fn history_of(records: &[Record]) -> Vec<ChatMessage> {
         }
     }
     history
+}
+
+/// 记录里最后生效的选区：`None` 表示没有绑定（或者绑定后又取消了）。
+pub fn region_of(records: &[Record]) -> Option<Region> {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Region { region } => Some(*region),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// 一个会话的写入端：文件一直开着，每条记录写完就 flush。
@@ -277,6 +302,7 @@ mod tests {
         vec![
             Record::User {
                 text: question.into(),
+                attachments: Vec::new(),
             },
             Record::ToolCall {
                 name: "app_tts".into(),
@@ -391,6 +417,7 @@ mod tests {
         first
             .append(&Record::User {
                 text: "后来又写了一行".into(),
+                attachments: Vec::new(),
             })
             .unwrap();
         // 启动时读到的是程序关掉之后的状态：文件都关了，修改时间才是准的
@@ -462,11 +489,82 @@ mod tests {
         assert!(!loaded.torn_tail);
         assert_eq!(loaded.damaged, 1);
         assert_eq!(loaded.records.len(), 3);
-        assert_eq!(loaded.records[1], Record::User { text: "第二问".into() });
+        assert_eq!(
+            loaded.records[1],
+            Record::User {
+                text: "第二问".into(),
+                attachments: Vec::new()
+            }
+        );
         assert_eq!(
             loaded.records[2],
             Record::Notice { kind: NoticeKind::Error, text: "坏了".into() }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 带附件的用户记录和选区记录写进去再读出来是同一份；旧文件里没有 attachments 的 user 行照样能读，
+    /// 选区以最后一条记录为准
+    #[test]
+    fn attachments_and_the_pinned_region_round_trip() {
+        let dir = temp_data_dir("attachments");
+        let mut writer = SessionWriter::create(&dir, "m").unwrap();
+        let mut shot = Attachment::new(ArtifactKind::Image, "C:/data/attachments/s/截图-181520.png".into(), "截图-181520.png");
+        shot.artifact.width = Some(1920);
+        shot.bytes = 3_145_728;
+        shot.ocr = Some("文件  编辑".into());
+        writer
+            .append(&Record::Region {
+                region: Some((0, 0, 1280, 720)),
+            })
+            .unwrap();
+        writer
+            .append(&Record::User {
+                text: "这是什么".into(),
+                attachments: vec![shot.clone()],
+            })
+            .unwrap();
+        writer
+            .append(&Record::Region {
+                region: Some((10, 20, 300, 200)),
+            })
+            .unwrap();
+        drop(writer);
+        let loaded = load_latest(&dir).unwrap();
+        assert_eq!(loaded.records[1], Record::Region { region: Some((0, 0, 1280, 720)) });
+        assert_eq!(
+            loaded.records[2],
+            Record::User {
+                text: "这是什么".into(),
+                attachments: vec![shot]
+            }
+        );
+        assert_eq!(region_of(&loaded.records), Some((10, 20, 300, 200)), "最后一条选区记录生效");
+
+        // 旧版本的文件：user 行没有 attachments，也没有 region 记录
+        let file = paths::session_file_in(&dir, "20261217-154102");
+        std::fs::write(
+            &file,
+            concat!(
+                "{\"type\":\"meta\",\"version\":1,\"id\":\"20261217-154102\",\"created\":\"2026-12-17 15:41:02\",\"model\":\"m\"}\n",
+                "{\"type\":\"user\",\"text\":\"第一问\"}\n",
+                "{\"type\":\"assistant\",\"text\":\"答\"}\n",
+            ),
+        )
+        .unwrap();
+        let older = load_latest(&dir).unwrap();
+        assert_eq!(
+            older.records[1],
+            Record::User {
+                text: "第一问".into(),
+                attachments: Vec::new()
+            }
+        );
+        assert_eq!(region_of(&older.records), None);
+        // 取消选区记成 null
+        let cleared: Record = serde_json::from_str(r#"{"type":"region","region":null}"#).unwrap();
+        assert_eq!(cleared, Record::Region { region: None });
+        assert_eq!(region_of(&[cleared, Record::Region { region: None }]), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

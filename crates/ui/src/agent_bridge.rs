@@ -6,12 +6,66 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agent::{order, render_context_snapshot, Artifact, PromptContext, PromptSection, SystemPrompt, ToolOutput, ToolRegistry, TurnObserver};
+use agent::{order, render_context_snapshot, Artifact, ArtifactKind, PromptContext, PromptSection, SystemPrompt, ToolOutput, ToolRegistry, TurnObserver};
 use llm::{ChatMessage, ChatResponse, LlmClient, OpenAiCompatibleClient, ToolCall};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use smol::channel::Sender;
 
 use crate::settings::AgentConfig;
+
+/// 对话里的一条附件。文件留在本地，交给模型的是路径、基本信息和（图片、选区截图的）识别文字；
+/// 它也写进会话记录，重启后消息下面的卡片靠它恢复。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// 是图片、音频还是普通文件，以及路径、名称、尺寸——和工具产出用的是同一个结构
+    #[serde(flatten)]
+    pub artifact: Artifact,
+    /// 文件大小（字节）
+    #[serde(default)]
+    pub bytes: u64,
+    /// 图片在本机识别出的文字；没识别、没识别出文字或识别失败时为空
+    #[serde(default)]
+    pub ocr: Option<String>,
+    /// 文本类文件的内容（发送时现读，只在这一轮用，不写进会话记录）
+    #[serde(skip)]
+    pub text: Option<String>,
+}
+
+impl Attachment {
+    /// 一条附件：`kind` 决定模型消息里怎么介绍它，`label` 是给人看的名字。
+    pub fn new(kind: ArtifactKind, path: std::path::PathBuf, label: impl Into<String>) -> Self {
+        Self {
+            artifact: Artifact {
+                kind,
+                path,
+                label: label.into(),
+                width: None,
+                height: None,
+                seconds: None,
+            },
+            bytes: 0,
+            ocr: None,
+            text: None,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.artifact.path
+    }
+
+    pub fn label(&self) -> &str {
+        &self.artifact.label
+    }
+}
+
+/// 绑定的选区在发送这一刻的内容：截下来的图（连同识别文字）和读取失败时的原因。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionSnapshot {
+    pub region: (i32, i32, u32, u32),
+    pub image: Option<Attachment>,
+    pub error: Option<String>,
+}
 
 /// 交给 Agent 的运行时事实（进入 user-role 动态上下文快照）。
 #[derive(Clone, Default)]
@@ -22,6 +76,50 @@ pub struct AgentContext {
     pub backend: String,
     /// 最近一次识别结果。
     pub ocr_text: String,
+    /// 这条消息带的附件（选区截图不在这里，在 `region_snapshot`）。
+    pub attachments: Vec<Attachment>,
+    /// 绑定了选区时，发送这一刻读到的内容。
+    pub region_snapshot: Option<RegionSnapshot>,
+}
+
+/// 一条附件的识别文字最多带给模型这么多字；超出的让模型自己按需读文件。
+const ATTACHMENT_OCR_CHARS: usize = 6000;
+/// 文本类文件的内容最多带这么多字。
+const ATTACHMENT_TEXT_CHARS: usize = 20_000;
+/// 识别文字按扩展名判断是不是文本类文件。
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "toml", "yaml", "yml", "ini", "cfg", "log", "srt", "vtt",
+    "xml", "html", "htm", "rs", "py", "js", "ts", "c", "h", "cpp", "hpp", "cs", "java", "go", "sh", "bat", "ps1", "sql",
+];
+
+/// 文件大小给人看的写法：`2.1 MB`、`3 KB`、`512 B`。
+pub fn size_label(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{} KB", (bytes / KB).max(1))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 按扩展名判断是不是文本类文件（内容会直接带给模型）。
+pub fn is_text_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// 截到前 `max` 个字，超出的加省略号并注明。
+fn excerpt(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(max).collect();
+    if trimmed.chars().count() > max {
+        out.push_str(&format!("…（内容太长，只带了前 {max} 个字）"));
+    }
+    out
 }
 
 /// 模拟接口的地址前缀：填它就不联网，走一遍界面流程（调试用）。
@@ -53,6 +151,18 @@ pub fn build_system_prompt(model: &str, backend: &str) -> SystemPrompt {
          give them the text and then call `app_tts` with it: the app plays the audio for them. \
          Images and audio produced by tools are shown to the user directly, so never paste file \
          paths into your reply unless they ask where a file is saved.",
+    ))
+    .unwrap();
+    sp.add_section(PromptSection::new(
+        "agent:attachments",
+        // 排在各个工具说明的前面
+        order::TOOL_BEGIN - 1,
+        "Attachments: a user message may carry an [附件] block listing files. The files stay on \
+         this machine at the paths given there; pass those paths to the `app_*` tools \
+         (`image_path` for images, `audio_path` for audio). Images come with local OCR text, \
+         which can be incomplete or wrong for layouts, charts and photos. An [选区] block means \
+         the user pinned a region of their screen: call `ocr_read` with the given coordinates to \
+         read what that region shows right now.",
     ))
     .unwrap();
     sp.add_section(PromptSection::new(
@@ -89,7 +199,9 @@ pub fn build_system_prompt(model: &str, backend: &str) -> SystemPrompt {
 fn snapshot_body(ctx: &AgentContext) -> String {
     let mut lines = Vec::new();
     match ctx.region {
-        Some((x, y, w, h)) => lines.push(format!("Selected screen region: x={x}, y={y}, w={w}, h={h}")),
+        Some((x, y, w, h)) => lines.push(format!(
+            "Selected screen region: x={x}, y={y}, w={w}, h={h} (pinned by the user; call `ocr_read` with these coordinates to read what it shows now)"
+        )),
         None => lines.push("Selected screen region: none (ask the user to select one)".to_string()),
     }
     if !ctx.backend.trim().is_empty() {
@@ -106,12 +218,24 @@ fn snapshot_body(ctx: &AgentContext) -> String {
     lines.join("\n")
 }
 
-/// 交给模型的用户消息：没有附带的识别文字时就是问题本身。
+/// 交给模型的用户消息：没有附带的识别文字、附件和选区时就是问题本身。
 pub fn user_prompt(ctx: Option<&AgentContext>, question: &str) -> String {
     let question = question.trim();
-    let Some(ctx) = ctx.filter(|ctx| !ctx.ocr_text.trim().is_empty()) else {
+    let Some(ctx) = ctx else {
         return question.to_string();
     };
+    let blocks = attachment_blocks(ctx);
+    if !blocks.is_empty() {
+        let opening = if question.is_empty() {
+            "我发来了一些附件，请看下面的内容。"
+        } else {
+            question
+        };
+        return format!("{opening}\n\n{blocks}");
+    }
+    if ctx.ocr_text.trim().is_empty() {
+        return question.to_string();
+    }
     let ocr = ctx.ocr_text.trim();
     // 识别结果可能很长，只带前一段，其余的让模型自己按需看
     let mut excerpt: String = ocr.chars().take(4000).collect();
@@ -129,6 +253,108 @@ pub fn user_prompt(ctx: Option<&AgentContext>, question: &str) -> String {
              如果现有文字不足以回答，可调用 ocr_read / screenshot 工具补充观察；不要臆测未见内容。"
         )
     }
+}
+
+/// 附件清单（`[附件]`）和选区说明（`[选区]`）：两者都没有时是空串。
+fn attachment_blocks(ctx: &AgentContext) -> String {
+    let mut blocks = Vec::new();
+    if !ctx.attachments.is_empty() {
+        let mut lines = vec![format!("[附件] 共 {} 个：", ctx.attachments.len())];
+        for (index, attachment) in ctx.attachments.iter().enumerate() {
+            lines.push(describe_attachment(index + 1, attachment));
+        }
+        if ctx.attachments.iter().any(|a| a.artifact.kind == ArtifactKind::Image) {
+            lines.push(
+                "图片需要更仔细的识别、打标或分类时，用 app_ocr / app_tagging / app_classify 等工具，\
+                 image_path 填上面的路径。"
+                    .to_string(),
+            );
+        }
+        blocks.push(lines.join("\n"));
+    }
+    if let Some(snapshot) = &ctx.region_snapshot {
+        let (x, y, w, h) = snapshot.region;
+        let mut lines = vec![format!(
+            "[选区] 用户在屏幕上框选了一块区域（x={x}, y={y}, w={w}, h={h}），后面的问题可能和它有关。"
+        )];
+        if let Some(image) = &snapshot.image {
+            lines.push(format!(
+                "发送这条消息时它显示的画面：`{}`",
+                image.artifact.path.display()
+            ));
+            match image.ocr.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(text) => lines.push(format!(
+                    "本机 OCR 识别到的文字：\n{}",
+                    indent(&excerpt(text, ATTACHMENT_OCR_CHARS))
+                )),
+                None => lines.push("本机 OCR 没有从这块区域识别到文字。".to_string()),
+            }
+        }
+        if let Some(error) = &snapshot.error {
+            lines.push(format!("读取这块区域失败了：{error}"));
+        }
+        lines.push("回答过程中可以用 ocr_read 工具按上面的坐标随时读取这块区域的当前内容。".to_string());
+        blocks.push(lines.join("\n"));
+    }
+    blocks.join("\n\n")
+}
+
+/// 清单里的一条：告诉模型这是什么、在哪里、里面有什么。
+fn describe_attachment(index: usize, attachment: &Attachment) -> String {
+    let artifact = &attachment.artifact;
+    let path = artifact.path.display();
+    let name = &artifact.label;
+    let size = if attachment.bytes > 0 {
+        format!("，{}", size_label(attachment.bytes))
+    } else {
+        String::new()
+    };
+    match artifact.kind {
+        ArtifactKind::Image => {
+            let dims = match (artifact.width, artifact.height) {
+                (Some(w), Some(h)) => format!("，{w}×{h}"),
+                _ => String::new(),
+            };
+            let ocr = match attachment.ocr.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(text) => format!(
+                    "本机 OCR 识别到的文字：\n{}",
+                    indent(&excerpt(text, ATTACHMENT_OCR_CHARS))
+                ),
+                None => "本机 OCR 没有从这张图里识别到文字；它可能是照片、图表或者没有文字的画面。"
+                    .to_string(),
+            };
+            format!("{index}. 图片「{name}」{dims}{size}，文件：`{path}`\n   {ocr}")
+        }
+        ArtifactKind::Audio => format!(
+            "{index}. 音频「{name}」{size}，文件：`{path}`\n   \
+             需要它的文字内容时，调用 app_asr 工具，audio_path 填上面的路径。"
+        ),
+        ArtifactKind::Video => format!("{index}. 视频「{name}」{size}，文件：`{path}`"),
+        ArtifactKind::File => match attachment.text.as_deref() {
+            Some(text) => format!(
+                "{index}. 文本文件「{name}」{size}，文件：`{path}`，内容：\n{}",
+                indent(&excerpt(text, ATTACHMENT_TEXT_CHARS))
+            ),
+            None => format!(
+                "{index}. 文件「{name}」{size}，文件：`{path}`\n   \
+                 （目前没有能读取这种文件内容的工具，只能看到它的文件名和路径。）"
+            ),
+        },
+    }
+}
+
+/// 每一行前面加上 `prefix`（空行不加）。
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::from("\n")
+            } else {
+                format!("   {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 模型接口：地址以 [`MOCK_BASE_URL`] 开头时用不联网的模拟客户端。
@@ -332,6 +558,23 @@ fn mock_image() -> Option<String> {
         .filter(|path| !path.trim().is_empty())
 }
 
+/// 模拟模型在回复里原样附上的附件说明最多这么多个字。
+const MOCK_ECHO_CHARS: usize = 1200;
+
+/// 用户消息里交给模型的附件说明（从 `[附件]` 或 `[选区]` 开始到结尾），没有时返回 `None`。
+/// 模拟模型把它原样附在回复里，界面上就能核对模型实际收到了什么。
+pub fn attachment_excerpt(user_message: &str) -> Option<String> {
+    let start = user_message
+        .find("[附件]")
+        .or_else(|| user_message.find("[选区]"))?;
+    let block = &user_message[start..];
+    let mut text: String = block.chars().take(MOCK_ECHO_CHARS).collect();
+    if block.chars().count() > MOCK_ECHO_CHARS {
+        text.push('…');
+    }
+    Some(text)
+}
+
 impl LlmClient for MockClient {
     fn chat(&self, req: &llm::ChatRequest) -> Result<ChatResponse, String> {
         let call = {
@@ -345,6 +588,14 @@ impl LlmClient for MockClient {
             .rev()
             .find(|m| m.role == "tool")
             .map(|m| m.content.clone());
+        let echo = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .and_then(|m| attachment_excerpt(&m.content))
+            .map(|block| format!("\n\n模拟模型收到的附件说明：\n\n```text\n{block}\n```"))
+            .unwrap_or_default();
         match (call, tool_result) {
             (1, _) | (_, None) => Ok(ChatResponse {
                 content: String::new(),
@@ -371,7 +622,7 @@ impl LlmClient for MockClient {
                      1. 语音卡片能放、能暂停\n2. 图片卡片点一下就打开\n\n\
                      ```text\nmiaocr-cli tts --text \"你好\" -o out.wav\n```\n\n\
                      它返回：\n\n> {}\n\n\
-                     以上都是模拟的内容。",
+                     以上都是模拟的内容。{echo}",
                     mock_image().map(|_| "语音合成、图像超分").unwrap_or("语音合成"),
                     result
                 ),
@@ -384,6 +635,7 @@ impl LlmClient for MockClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent::ArtifactKind;
 
     #[test]
     fn system_prompt_has_identity_persona_and_mode() {
@@ -395,6 +647,10 @@ mod tests {
         // 朗读类的请求要调语音合成；产出不要贴路径
         assert!(rendered.contains("call `app_tts`"));
         assert!(rendered.contains("never paste file"));
+        // 附件的约定排在各个工具说明的前面
+        let attachments_at = rendered.find("[附件] block").expect("attachment guidance");
+        assert!(rendered[attachments_at..].contains("`image_path` for images"));
+        assert!(rendered[..attachments_at].find("[tool:").is_none(), "附件约定在工具说明之前");
         assert!(!rendered.contains("{{"));
     }
 
@@ -404,6 +660,7 @@ mod tests {
             region: Some((10, 20, 300, 200)),
             backend: "Tesseract".into(),
             ocr_text: "hello".into(),
+            ..AgentContext::default()
         };
         let body = snapshot_body(&ctx);
         assert!(body.contains("x=10, y=20, w=300, h=200"));
@@ -438,6 +695,172 @@ mod tests {
         // 不带问题也可以：让模型解释这段文字
         let explain = user_prompt(Some(&ctx), "");
         assert!(explain.contains("请简要说明这段内容"));
+    }
+
+    fn attachment(kind: ArtifactKind, name: &str, ext: &str) -> Attachment {
+        Attachment::new(kind, std::path::PathBuf::from(format!("C:/data/attachments/s1/{name}.{ext}")), name)
+    }
+
+    #[test]
+    fn prompt_lists_attachments_by_kind() {
+        let mut image = attachment(ArtifactKind::Image, "截图-181520", "png");
+        image.artifact.width = Some(1920);
+        image.artifact.height = Some(1080);
+        image.bytes = 3_145_728;
+        image.ocr = Some("文件  编辑  查看".into());
+        let mut audio = attachment(ArtifactKind::Audio, "会议", "wav");
+        audio.bytes = 2_200_000;
+        let mut notes = attachment(ArtifactKind::File, "notes", "md");
+        notes.bytes = 900;
+        notes.text = Some("# 标题\n正文".into());
+        let other = attachment(ArtifactKind::File, "设计稿", "pdf");
+        let ctx = AgentContext {
+            attachments: vec![image, audio, notes, other],
+            ..AgentContext::default()
+        };
+
+        let prompt = user_prompt(Some(&ctx), "总结一下");
+        assert!(prompt.starts_with("总结一下\n\n[附件] 共 4 个："));
+        assert!(prompt.contains("1. 图片「截图-181520」，1920×1080，3.0 MB，文件：`C:/data/attachments/s1/截图-181520.png`"));
+        assert!(prompt.contains("   本机 OCR 识别到的文字：\n   文件  编辑  查看"));
+        assert!(prompt.contains("2. 音频「会议」，2.1 MB，文件：`C:/data/attachments/s1/会议.wav`"));
+        assert!(prompt.contains("调用 app_asr 工具，audio_path 填上面的路径"));
+        assert!(prompt.contains("3. 文本文件「notes」，900 B，文件：`C:/data/attachments/s1/notes.md`，内容：\n   # 标题\n   正文"));
+        assert!(prompt.contains("4. 文件「设计稿」，文件：`C:/data/attachments/s1/设计稿.pdf`"));
+        assert!(prompt.contains("没有能读取这种文件内容的工具"));
+        assert!(prompt.contains("用 app_ocr / app_tagging / app_classify 等工具，image_path 填上面的路径"));
+
+        // 不写问题也行：让模型看附件
+        let opening = user_prompt(Some(&ctx), "  ");
+        assert!(opening.starts_with("我发来了一些附件，请看下面的内容。\n\n[附件]"));
+        // 没识别出文字的图片如实说明
+        let blank = AgentContext {
+            attachments: vec![attachment(ArtifactKind::Image, "照片", "jpg")],
+            ..AgentContext::default()
+        };
+        let prompt = user_prompt(Some(&blank), "这是什么");
+        assert!(prompt.contains("1. 图片「照片」，文件：`C:/data/attachments/s1/照片.jpg`"));
+        assert!(prompt.contains("没有从这张图里识别到文字"));
+    }
+
+    /// 识别文字和文件内容太长时只带前面一段，并注明截断
+    #[test]
+    fn long_attachment_content_is_cut() {
+        let mut image = attachment(ArtifactKind::Image, "长图", "png");
+        image.ocr = Some("字".repeat(ATTACHMENT_OCR_CHARS + 10));
+        let mut text = attachment(ArtifactKind::File, "长文", "txt");
+        text.text = Some("行".repeat(ATTACHMENT_TEXT_CHARS + 5));
+        let ctx = AgentContext {
+            attachments: vec![image, text],
+            ..AgentContext::default()
+        };
+        let prompt = user_prompt(Some(&ctx), "");
+        assert!(prompt.contains(&format!("只带了前 {ATTACHMENT_OCR_CHARS} 个字")));
+        assert!(prompt.contains(&format!("只带了前 {ATTACHMENT_TEXT_CHARS} 个字")));
+        assert!(!prompt.contains(&"字".repeat(ATTACHMENT_OCR_CHARS + 1)));
+    }
+
+    #[test]
+    fn prompt_describes_the_pinned_region() {
+        let mut image = attachment(ArtifactKind::Image, "选区-182001", "png");
+        image.ocr = Some("晚上好".into());
+        let ctx = AgentContext {
+            region: Some((10, 20, 300, 200)),
+            region_snapshot: Some(RegionSnapshot {
+                region: (10, 20, 300, 200),
+                image: Some(image),
+                error: None,
+            }),
+            ..AgentContext::default()
+        };
+        let prompt = user_prompt(Some(&ctx), "这是什么");
+        assert!(prompt.contains("[选区] 用户在屏幕上框选了一块区域（x=10, y=20, w=300, h=200）"));
+        assert!(prompt.contains("发送这条消息时它显示的画面：`C:/data/attachments/s1/选区-182001.png`"));
+        assert!(prompt.contains("本机 OCR 识别到的文字：\n   晚上好"));
+        assert!(prompt.contains("用 ocr_read 工具按上面的坐标随时读取"));
+
+        // 读取失败时如实告诉模型，不影响发出
+        let failed = AgentContext {
+            region_snapshot: Some(RegionSnapshot {
+                region: (0, 0, 10, 10),
+                image: None,
+                error: Some("屏幕上没有这块区域".into()),
+            }),
+            ..AgentContext::default()
+        };
+        let prompt = user_prompt(Some(&failed), "看看");
+        assert!(prompt.contains("读取这块区域失败了：屏幕上没有这块区域"));
+        assert!(prompt.starts_with("看看\n\n[选区]"));
+        // 快照里也说明这块区域可以随时再读
+        let body = snapshot_body(&ctx);
+        assert!(body.contains("call `ocr_read` with these coordinates"));
+    }
+
+    #[test]
+    fn attachment_round_trips_and_skips_the_transient_text() {
+        let mut attachment = attachment(ArtifactKind::Image, "a", "png");
+        attachment.bytes = 12;
+        attachment.ocr = Some("你好".into());
+        attachment.text = Some("不落盘".into());
+        let json = serde_json::to_string(&attachment).unwrap();
+        assert!(json.contains("\"kind\":\"image\""), "{json}");
+        assert!(json.contains("\"path\""));
+        assert!(!json.contains("不落盘"));
+        let back: Attachment = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.artifact.kind, ArtifactKind::Image);
+        assert_eq!(back.bytes, 12);
+        assert_eq!(back.ocr.as_deref(), Some("你好"));
+        assert_eq!(back.text, None);
+        // 旧记录里的附件没有 bytes / ocr 字段也能读
+        let old = r#"{"kind":"file","path":"C:/x/a.pdf","label":"a.pdf","width":null,"height":null,"seconds":null}"#;
+        let back: Attachment = serde_json::from_str(old).unwrap();
+        assert_eq!(back.bytes, 0);
+        assert_eq!(back.ocr, None);
+    }
+
+    #[test]
+    fn sizes_and_text_files_are_classified() {
+        assert_eq!(size_label(512), "512 B");
+        assert_eq!(size_label(3_145_728), "3.0 MB");
+        assert_eq!(size_label(2_200_000), "2.1 MB");
+        assert_eq!(size_label(900), "900 B");
+        assert!(is_text_file(std::path::Path::new("C:/x/NOTES.MD")));
+        assert!(is_text_file(std::path::Path::new("a.srt")));
+        assert!(!is_text_file(std::path::Path::new("a.pdf")));
+        assert!(!is_text_file(std::path::Path::new("a.png")));
+    }
+
+    /// 模拟模型把交给模型的附件说明原样附在回复里；没有附件时回复里没有这一段
+    #[test]
+    fn mock_client_echoes_the_attachment_block() {
+        let client = MockClient::default();
+        let messages = |user: &str| {
+            vec![
+                ChatMessage::new("user", user),
+                ChatMessage::tool_result("mock-call-1", "已生成音频：x.wav"),
+            ]
+        };
+        let plain = client
+            .chat(&llm::ChatRequest {
+                model: String::new(),
+                messages: messages("你好"),
+                tools: Vec::new(),
+            })
+            .unwrap();
+        assert!(!plain.content.contains("附件说明"));
+
+        let user = "看看\n\n[附件] 共 1 个：\n1. 图片「a.png」，文件：`C:/a.png`";
+        let with = client
+            .chat(&llm::ChatRequest {
+                model: String::new(),
+                messages: messages(user),
+                tools: Vec::new(),
+            })
+            .unwrap();
+        assert!(with.content.contains("模拟模型收到的附件说明"));
+        assert!(with.content.contains("```text\n[附件] 共 1 个：\n1. 图片「a.png」，文件：`C:/a.png`\n```"));
+        assert_eq!(attachment_excerpt("问题"), None);
+        assert!(attachment_excerpt("问题\n\n[选区] 用户在屏幕上框选了一块区域").is_some());
     }
 
     #[test]

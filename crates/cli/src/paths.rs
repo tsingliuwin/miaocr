@@ -6,8 +6,9 @@
 //! ├── settings.json   设置（含大模型接口）
 //! ├── logs/           run.log、panic.log
 //! ├── sessions/       <会话id>.jsonl，一个会话一个文件
+//! ├── attachments/   对话里发出去的附件和选区截图，按会话分目录：<会话id>/<名字>.<扩展名>
 //! ├── output/         产出，按日期分目录：<日期>/<会话id->模块-时分秒[-序号].<扩展名>
-//! ├── tmp/            临时文件（问 AI 截的整屏图、命令行从 stdin 读进来的输入）
+//! ├── tmp/            临时文件（问 AI 截的整屏图、命令行从 stdin 读进来的输入、还没发出去的附件）
 //! └── models/         模型包
 //! ```
 //!
@@ -93,6 +94,27 @@ pub fn log_file_in(data_dir: &Path, name: &str) -> PathBuf {
 /// 会话文件：`<数据目录>/sessions/<会话id>.jsonl`。不建目录。
 pub fn session_file_in(data_dir: &Path, id: &str) -> PathBuf {
     sessions_dir_in(data_dir).join(format!("{id}.jsonl"))
+}
+
+/// 附件目录 `<数据目录>/attachments/<会话id>`：对话里发出去的附件和选区截图都挪到这里，
+/// 一个会话一个文件夹（会话 id 来自程序自己，不含路径分隔符）。不建目录。
+pub fn attachment_dir_in(data_dir: &Path, session: &str) -> PathBuf {
+    data_dir.join("attachments").join(session)
+}
+
+/// 还没发出去的附件先放临时目录：`<数据目录>/tmp/miaocr-attach-<进程号>-<序号>.<扩展名>`。
+/// 目录建出来；`extension` 不带点。序号是进程内的计数，同一个进程里不会重名。
+pub fn staged_attachment_path(data_dir: &Path, extension: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let dir = tmp_dir_in(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    Ok(dir.join(format!(
+        "miaocr-attach-{}-{n}.{}",
+        std::process::id(),
+        extension.trim_start_matches('.')
+    )))
 }
 
 /// 本地时间里的一个时刻。
@@ -399,6 +421,33 @@ mod tests {
         assert!(tmp.join("new.txt").exists(), "刚写的可能正有人在用");
         assert!(tmp.join("sub").join("inner.txt").exists(), "不进子目录");
         clear_tmp_in(&dir.join("nowhere"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachments_sit_in_a_folder_per_session() {
+        let root = Path::new("C:/Users/x/.miaocr");
+        assert_eq!(
+            attachment_dir_in(root, "20261217-154102"),
+            root.join("attachments").join("20261217-154102")
+        );
+    }
+
+    /// 暂存的附件放临时目录，同一个进程里连续要两个不会重名；扩展名前的点会去掉
+    #[test]
+    fn staged_attachments_are_unique_and_in_tmp() {
+        let dir = std::env::temp_dir().join(format!("miaocr-paths-staged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = staged_attachment_path(&dir, ".png").unwrap();
+        let second = staged_attachment_path(&dir, "png").unwrap();
+        assert!(first.starts_with(tmp_dir_in(&dir)));
+        assert!(first.is_dir() == false && !first.exists(), "只给路径，不建文件");
+        assert_ne!(first, second);
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&format!("miaocr-attach-{}-", std::process::id()))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

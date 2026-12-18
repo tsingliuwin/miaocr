@@ -6,13 +6,16 @@
 //! 工具产出的语音、图片直接摆在对话里（能放、能点开看），不用自己去文件夹里找。
 //! 对话在后台线程上跑（`agent_bridge::chat_turn`），界面线程只收事件。
 //! 每一轮都记进会话文件（`crate::session`），启动时把上一次的对话找回来。
-//! 把文件拖到这一页上，会交给能处理它的工具页（和以前首页的投放区一样）。
+//! 输入框上可以截图、框选屏幕区域、添加图片和文件（也可以拖进来、粘贴进来）：它们作为附件跟着消息
+//! 进入对话——图片先在本机识别成文字，文件把路径告诉模型，由它决定要不要调用工具处理；
+//! 框选的区域会一直绑着，每发一条消息都带上它此刻的画面和识别文字。
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,13 +36,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use llm::ChatMessage;
 use smol::Timer;
+use vision::BackendType;
 
-use crate::agent_bridge::{self, ChatEvent};
+use crate::agent_bridge::{self, Attachment, ChatEvent, RegionSnapshot};
 use crate::app::{h_flex, v_flex, AppShell};
 use crate::logging::tlog;
-use crate::session::{self, NoticeKind, Record, ToolEnd};
+use crate::ocr_worker::OcrJob;
+use crate::session::{self, NoticeKind, Record, Region, ToolEnd};
 use crate::settings::AgentConfig;
 use crate::workbench::{audio_card, file_card, image_card, AudioHost, AudioPlayer, WAVE_BUCKETS};
+use miaocr_cli::paths;
 
 /// 轮询间隔：看一眼接口设置文件有没有改。
 const TICK: Duration = Duration::from_millis(500);
@@ -51,6 +57,11 @@ const DRAG_OVER: Duration = Duration::from_millis(400);
 const PREVIEW_EDGE: u32 = 720;
 /// 离最底下不到这么多像素，就算用户停在底部：卡片加载完把内容顶高之后可以接着跟。
 const TAIL_SLACK: f32 = 8.;
+/// 一条消息最多带这么多附件；单个附件最大 100 MB。
+const MAX_ATTACHMENTS: usize = 20;
+const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// 输入框附件栏里图片缩略图的边长。
+const CHIP_EDGE: f32 = 48.;
 /// 恢复会话时，最后一轮没有答完（程序在回答之前被关）就补上这一句。
 const UNFINISHED: &str = "上一轮没有答完（程序在回答之前被关闭），可以接着问";
 /// 点一下就能发出去的几个例子。
@@ -83,7 +94,11 @@ impl From<ToolEnd> for ToolState {
 /// 消息列表里的一条。
 #[derive(Debug, Clone)]
 enum Entry {
-    User(String),
+    User {
+        text: String,
+        /// 这句话带的附件（截图、选区的画面、图片、文件），画在气泡下面。
+        attachments: Vec<Attachment>,
+    },
     Assistant { text: String, pending: bool },
     Tool {
         name: String,
@@ -135,6 +150,16 @@ pub struct ChatPage {
     player: AudioPlayer<(usize, usize)>,
     /// 窗口句柄：播放出错时弹通知用。
     window: Option<AnyWindowHandle>,
+    /// 常驻 OCR 线程的投递端：截图、读选区、识别附件都在它上面做。
+    jobs: Sender<OcrJob>,
+    /// 输入框里还没发出去的附件；文件暂存在 `tmp/`，发送时挪进这个会话的附件目录。
+    attachments: Vec<Attachment>,
+    /// 绑定的屏幕区域：每发一条消息都带上它此刻的画面和识别文字，直到用户去掉。
+    region: Option<Region>,
+    /// 正在截图或框选（主窗口这时是收起的）。
+    capturing: bool,
+    /// 发送前的准备（读选区、识别图片）正在进行。
+    preparing: bool,
 }
 
 impl AudioHost for ChatPage {
@@ -150,7 +175,7 @@ impl AudioHost for ChatPage {
 }
 
 impl ChatPage {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, jobs: Sender<OcrJob>, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("问点什么，或者让我看看屏幕…")
@@ -191,6 +216,11 @@ impl ChatPage {
             previews: HashMap::new(),
             player: AudioPlayer::default(),
             window: None,
+            jobs,
+            attachments: Vec::new(),
+            region: None,
+            capturing: false,
+            preparing: false,
         };
         page.restore(cx);
         cx.spawn(async move |this, cx| loop {
@@ -238,6 +268,8 @@ impl ChatPage {
         let (entries, unfinished) = replay(&loaded.records);
         self.history = session::history_of(&loaded.records);
         self.entries = entries;
+        // 框选过的屏幕区域也跟着会话回来：接着聊时每条消息照样带上它当前的内容
+        self.region = session::region_of(&loaded.records);
         if unfinished {
             tlog("chat: 上一次的最后一轮没有答完");
         }
@@ -254,13 +286,27 @@ impl ChatPage {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Tool { artifacts, .. } => Some(artifacts.as_slice()),
+                // 用户消息带的附件排在工具产出之后，所以下面按路径去重时不会把它们挤掉
                 _ => None,
             })
             .flatten()
             .cloned()
+            .chain(
+                self.entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::User { attachments, .. } => Some(attachments.as_slice()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|attachment| attachment.artifact.clone()),
+            )
             .collect();
         for artifact in &artifacts {
             self.load_preview(artifact, cx);
+        }
+        if self.region.is_some() {
+            tlog("chat: 恢复了框选的屏幕区域");
         }
         self.follow_tail = true;
         tlog(&format!(
@@ -280,6 +326,10 @@ impl ChatPage {
                 tlog(&format!("chat: 新会话 {}", writer.id()));
                 tools::set_session(Some(writer.id().to_string()));
                 self.session = Some(writer);
+                // 会话开始之前就框选好的区域也记进去，重启后才找得回来
+                if let Some(region) = self.region {
+                    self.record(Record::Region { region: Some(region) });
+                }
             }
             Err(e) => tlog(&format!("chat: 建不了会话文件，这一轮不记录：{e}")),
         }
@@ -315,22 +365,87 @@ impl ChatPage {
         self.with_shell(cx, |shell, cx| shell.open_settings(window, cx));
     }
 
-    /// 发送一条消息：输入框里的，或者点示例填进来的。
+    /// 发送一条消息：输入框里的，或者点示例填进来的。带着输入框里还没发出去的附件和绑定的选区。
     pub(crate) fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if self.busy || text.is_empty() {
+        if self.busy || self.preparing || self.capturing {
+            return;
+        }
+        if text.is_empty() && self.attachments.is_empty() && self.region.is_none() {
             return;
         }
         self.tick(cx);
         self.clear_input = true;
         self.follow_tail = true;
-        self.entries.push(Entry::User(text.clone()));
         self.ensure_session();
-        self.record(Record::User { text: text.clone() });
+        // 暂存的附件挪进这个会话的附件目录（建不了会话文件就先留在 tmp/）
+        let mut attachments = std::mem::take(&mut self.attachments);
+        for attachment in &mut attachments {
+            self.move_into_session(attachment);
+        }
+        // 选区要现读、没识别过的图片要识别：要一点时间，先亮「准备中」，好了再发出这一轮
+        let needs_reading = self.region.is_some()
+            || attachments
+                .iter()
+                .any(|a| a.artifact.kind == ArtifactKind::Image && a.ocr.is_none());
+        if !needs_reading {
+            self.start_turn(text, attachments, None, cx);
+            return;
+        }
+        self.preparing = true;
+        cx.notify();
+        let jobs = self.jobs.clone();
+        let region = self.region;
+        let session = self.session.as_ref().map(|s| s.id().to_string());
+        cx.spawn(async move |this, cx| {
+            let snapshot = match region {
+                Some(region) => Some(read_region(&jobs, region, session.as_deref()).await),
+                None => None,
+            };
+            for attachment in &mut attachments {
+                prepare_attachment(&jobs, attachment).await;
+            }
+            let _ = this.update(cx, |page, cx| {
+                page.preparing = false;
+                page.start_turn(text, attachments, snapshot, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 附件都准备好了，真正发出这一轮：记下用户的话，起后台线程跑对话。
+    fn start_turn(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        snapshot: Option<RegionSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let reading_failed = snapshot.as_ref().and_then(|s| s.error.clone());
+        // 选区这一刻的画面也是这条消息的附件：卡片摆在气泡下面，重启后也还在
+        let mut shown = attachments.clone();
+        if let Some(image) = snapshot.as_ref().and_then(|s| s.image.clone()) {
+            shown.push(image);
+        }
+        self.entries.push(Entry::User {
+            text: text.clone(),
+            attachments: shown.clone(),
+        });
+        for attachment in &shown {
+            self.load_preview(&attachment.artifact, cx);
+        }
+        self.ensure_session();
+        self.record(Record::User {
+            text: text.clone(),
+            attachments: shown,
+        });
         self.entries.push(Entry::Assistant {
             text: String::new(),
             pending: true,
         });
+        if let Some(error) = reading_failed {
+            self.toast(format!("选区没有读到，这一轮不带它：{error}"), cx);
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
@@ -338,13 +453,20 @@ impl ChatPage {
         self.turn += 1;
         let turn = self.turn;
         let config = self.config.clone();
+        let ctx = agent_bridge::AgentContext {
+            region: self.region,
+            backend: current_backend().log_name().to_string(),
+            ocr_text: String::new(),
+            attachments,
+            region_snapshot: snapshot,
+        };
         // 历史用克隆：这一轮失败时界面上的旧对话还留着，下一轮照样能接着问
         let history = self.history.clone();
         let (tx, rx) = smol::channel::unbounded::<ChatEvent>();
         let spawned = std::thread::Builder::new().name("app-chat".into()).spawn(move || {
             let mut finished = false;
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                agent_bridge::chat_turn(&config, None, &text, history, cancel, tx.clone());
+                agent_bridge::chat_turn(&config, Some(&ctx), &text, history, cancel, tx.clone());
                 finished = true;
             }));
             if !finished {
@@ -507,15 +629,271 @@ impl ChatPage {
         self.send_requested = false;
         // 上一段对话里的语音不再放
         self.player.stop();
+        // 还没发出去的附件连同暂存的文件一起清掉，框选的区域也解除
+        self.discard_attachments();
+        self.region = None;
+        self.preparing = false;
         cx.notify();
     }
 
-    /// 拖进来的文件交给能处理它们的工具页：图片去文字识别、音频去语音识别……
+    // ── 附件：截图、选区、文件 ─────────────────────────────────────────────
+
+    /// 「截图」：收起主窗口，截下它所在的那块显示器，作为附件放进输入框。
+    fn capture_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capturing {
+            return;
+        }
+        self.capturing = true;
+        cx.notify();
+        let jobs = self.jobs.clone();
+        crate::capture::capture_screen_hidden(window, cx, &jobs, |this, shot, hidden, cx| {
+            this.capturing = false;
+            this.restore_window(hidden, cx);
+            match shot {
+                Ok(image) => {
+                    this.stage_image(&image, "屏幕截图", cx);
+                }
+                Err(e) => this.toast(format!("截图失败：{e}"), cx),
+            }
+        });
+    }
+
+    /// 「选区」：收起主窗口，让用户在屏幕上框一块区域；之后每条消息都带上它此刻的内容。
+    fn pick_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capturing {
+            return;
+        }
+        self.capturing = true;
+        cx.notify();
+        let jobs = self.jobs.clone();
+        crate::capture::pick_region_hidden(window, cx, &jobs, |this, picked, hidden, cx| {
+            this.capturing = false;
+            this.restore_window(hidden, cx);
+            match picked {
+                Ok(Some((region, _image))) => this.bind_region(region, cx),
+                Ok(None) => {}
+                Err(e) => this.toast(format!("选区失败：{e}"), cx),
+            }
+        });
+    }
+
+    /// 截图前把窗口收起来了的话，现在把它恢复回来。
+    fn restore_window(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if hidden {
+            self.with_shell(cx, |shell, cx| shell.reveal(cx));
+        }
+    }
+
+    fn bind_region(&mut self, region: Region, cx: &mut Context<Self>) {
+        self.region = Some(region);
+        self.record(Record::Region { region: Some(region) });
+        cx.notify();
+    }
+
+    fn clear_region(&mut self, cx: &mut Context<Self>) {
+        self.region = None;
+        self.record(Record::Region { region: None });
+        cx.notify();
+    }
+
+    /// 「附件」：弹出文件选择框，选中的图片、音频、文件都加进来。
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择图片或文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Ok(Some(files))) = picked {
+                    this.attach_paths(files, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 在输入框里粘贴：剪贴板里是图片或文件时作为附件，返回 true 表示这次粘贴已经处理了；
+    /// 纯文字照常交给输入框。
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut paths = Vec::new();
+        let mut handled = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    if let Ok(decoded) = image::load_from_memory(&image.bytes) {
+                        handled |= self.stage_image(&decoded, "粘贴的图片", cx);
+                    }
+                }
+                ClipboardEntry::ExternalPaths(copied) => paths.extend(copied.paths().iter().cloned()),
+                _ => {}
+            }
+        }
+        if !paths.is_empty() {
+            handled = true;
+            self.attach_paths(paths, cx);
+        }
+        handled
+    }
+
+    /// 还能再加附件吗？满了就提示一句。
+    fn has_slot(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.attachments.len() >= MAX_ATTACHMENTS {
+            self.toast(format!("一条消息最多带 {MAX_ATTACHMENTS} 个附件"), cx);
+            return false;
+        }
+        true
+    }
+
+    /// 把一张截图存成暂存文件，加进输入框的附件栏。
+    fn stage_image(&mut self, image: &image::DynamicImage, label: &str, cx: &mut Context<Self>) -> bool {
+        if !self.has_slot(cx) {
+            return false;
+        }
+        let path = match paths::staged_attachment_path(&crate::settings::data_dir(), "png") {
+            Ok(path) => path,
+            Err(e) => {
+                self.toast(format!("存不下截图：{e}"), cx);
+                return false;
+            }
+        };
+        if let Err(e) = crate::images::save_png(image, &path) {
+            self.toast(format!("存不下截图：{e}"), cx);
+            return false;
+        }
+        let mut attachment = Attachment::new(ArtifactKind::Image, path, label);
+        attachment.artifact.width = Some(image.width());
+        attachment.artifact.height = Some(image.height());
+        attachment.bytes = std::fs::metadata(attachment.path()).map(|m| m.len()).unwrap_or(0);
+        self.push_attachment(attachment, cx);
+        true
+    }
+
+    /// 把文件复制一份到暂存目录，加进输入框的附件栏（原文件不动）。
+    pub(crate) fn attach_paths(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for file in files {
+            if !self.has_slot(cx) {
+                break;
+            }
+            let Ok(meta) = std::fs::metadata(&file) else {
+                self.toast(format!("读不到文件：{}", file.display()), cx);
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > MAX_ATTACHMENT_BYTES {
+                self.toast(format!("文件太大（超过 100 MB）：{}", file.display()), cx);
+                continue;
+            }
+            let extension = file
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("bin")
+                .to_string();
+            let staged = match paths::staged_attachment_path(&crate::settings::data_dir(), &extension) {
+                Ok(path) => path,
+                Err(e) => {
+                    self.toast(format!("存不下附件：{e}"), cx);
+                    continue;
+                }
+            };
+            if let Err(e) = std::fs::copy(&file, &staged) {
+                self.toast(format!("复制不了文件：{e}"), cx);
+                continue;
+            }
+            let label = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.display().to_string());
+            let kind = match crate::images::file_kind(&file) {
+                crate::images::FileKind::Image => ArtifactKind::Image,
+                crate::images::FileKind::Audio => ArtifactKind::Audio,
+                crate::images::FileKind::Other => ArtifactKind::File,
+            };
+            let mut attachment = Attachment::new(kind, staged, label);
+            attachment.bytes = meta.len();
+            if kind == ArtifactKind::Image {
+                // 只读图片头，不解码整张图
+                if let Ok((w, h)) = image::image_dimensions(attachment.path()) {
+                    attachment.artifact.width = Some(w);
+                    attachment.artifact.height = Some(h);
+                }
+            }
+            self.push_attachment(attachment, cx);
+        }
+    }
+
+    fn push_attachment(&mut self, attachment: Attachment, cx: &mut Context<Self>) {
+        self.load_preview(&attachment.artifact, cx);
+        self.attachments.push(attachment);
+        cx.notify();
+    }
+
+    /// 从输入框的附件栏去掉一个，暂存的文件一起删掉。
+    fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.attachments.len() {
+            return;
+        }
+        let attachment = self.attachments.remove(index);
+        let _ = std::fs::remove_file(attachment.path());
+        self.previews.remove(attachment.path());
+        cx.notify();
+    }
+
+    fn discard_attachments(&mut self) {
+        for attachment in self.attachments.drain(..) {
+            let _ = std::fs::remove_file(attachment.path());
+        }
+    }
+
+    /// 发送时把暂存的附件挪进这个会话的附件目录（`attachments/<会话id>/名字-时分秒.扩展名`）。
+    /// 挪不动就留在 `tmp/`，这一轮照样能发。
+    fn move_into_session(&mut self, attachment: &mut Attachment) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let data_dir = crate::settings::data_dir();
+        let from = attachment.path().to_path_buf();
+        if !from.starts_with(paths::tmp_dir_in(&data_dir)) {
+            return;
+        }
+        let extension = from
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("bin")
+            .to_string();
+        let stem = Path::new(attachment.label())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("附件");
+        let name = format!("{stem}-{}", paths::now_local().clock());
+        let Ok(target) = paths::unused_path_in(
+            &paths::attachment_dir_in(&data_dir, session.id()),
+            &name,
+            &extension,
+        ) else {
+            return;
+        };
+        match std::fs::rename(&from, &target) {
+            Ok(()) => {
+                if let Some(preview) = self.previews.remove(&from) {
+                    self.previews.insert(target.clone(), preview);
+                }
+                attachment.artifact.path = target;
+            }
+            Err(e) => tlog(&format!("chat: 附件挪不进会话目录，先用暂存的那份：{e}")),
+        }
+    }
+
+    /// 拖进来的文件作为附件（图片、音频、其它文件都收）。
     fn drop_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         self.drag_over = None;
         let files = paths.paths().to_vec();
         if !files.is_empty() {
-            self.with_shell(cx, |shell, cx| shell.open_files(files, cx));
+            self.attach_paths(files, cx);
         }
     }
 
@@ -564,6 +942,10 @@ impl ChatPage {
             Entry::Tool { artifacts, .. } => artifacts
                 .get(artifact)
                 .map(|artifact| artifact.path.clone()),
+            // 用户消息带的附件（截图、选区的画面……）排在同一条消息里
+            Entry::User { attachments, .. } => attachments
+                .get(artifact)
+                .map(|attachment| attachment.artifact.path.clone()),
             _ => None,
         }
     }
@@ -739,17 +1121,36 @@ impl ChatPage {
         let theme = cx.theme().clone();
         let id = ("chat-entry", index as u64);
         match entry {
-            Entry::User(text) => Message::new()
-                .id(id)
-                .alignment(MessageAlignment::End)
-                .content(
-                    MessageContent::new().bubble(
+            Entry::User { text, attachments } => {
+                let mut content = MessageContent::new();
+                // 只有附件、没写文字时不画空气泡
+                if !text.is_empty() {
+                    content = content.bubble(
                         Bubble::new()
                             .with_variant(BubbleVariant::Filled)
                             .child(text.clone()),
-                    ),
-                )
-                .into_any_element(),
+                    );
+                }
+                if !attachments.is_empty() {
+                    let cards = v_flex()
+                        .w_full()
+                        .max_w(px(480.))
+                        .gap_2()
+                        .items_end()
+                        .children(
+                            attachments
+                                .iter()
+                                .enumerate()
+                                .map(|(n, attachment)| self.render_artifact(index, n, &attachment.artifact, cx)),
+                        );
+                    content = content.child(cards);
+                }
+                Message::new()
+                    .id(id)
+                    .alignment(MessageAlignment::End)
+                    .content(content)
+                    .into_any_element()
+            }
             Entry::Assistant { text, pending } => {
                 let bubble = if *pending {
                     Bubble::new().with_variant(BubbleVariant::Muted).child(
@@ -834,11 +1235,16 @@ impl ChatPage {
 
     /// 底部的输入框。外层这层就是输入框本身：和页面同色的底、圆角、细边框，聚焦时边框换成主色；
     /// 里面的文本区不带自己的边框和底色（原先灰色卡片里再套一个白框，显得又厚又灰）。
+    /// 最上面一条是附件栏（有附件或框选了区域才出现），中间是文本区，最下面一行是
+    /// 截图 / 选区 / 附件 / 新对话、提示文字、模型名和发送。
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let busy = self.busy;
+        let capturing = self.capturing;
         let stopping = busy && self.cancel.load(Ordering::SeqCst);
+        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let nothing_to_send = !has_text && self.attachments.is_empty() && self.region.is_none();
         let button: AnyElement = if busy {
             Button::new("chat-stop")
                 .outline()
@@ -848,15 +1254,27 @@ impl ChatPage {
                 .disabled(stopping)
                 .on_click(cx.listener(|this, _ev, _w, cx| this.stop(cx)))
                 .into_any_element()
+        } else if self.preparing {
+            // 读选区、识别图片只要一小会儿，这时还不能发下一条
+            Button::new("chat-prepare")
+                .outline()
+                .small()
+                .icon(IconName::LoaderCircle)
+                .label("准备中…")
+                .disabled(true)
+                .into_any_element()
         } else {
             Button::new("chat-send")
                 .primary()
                 .small()
                 .icon(IconName::Send)
                 .label("发送")
+                .disabled(nothing_to_send)
                 .on_click(cx.listener(|this, _ev, _w, _cx| this.send_requested = true))
                 .into_any_element()
         };
+        // 粘贴进来的图片、文件作为附件；纯文字照常交给输入框
+        let page = cx.entity();
         v_flex()
             .w_full()
             .gap_1()
@@ -881,18 +1299,52 @@ impl ChatPage {
                     inset: false,
                 }])
             })
+            .children(self.render_attachment_strip(cx))
             .child(
                 div()
                     .w_full()
                     .h(px(76.))
-                    .child(Textarea::new(&self.input).appearance(false).size_full()),
+                    .child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .size_full()
+                            .on_paste(move |item: &ClipboardItem, _window, cx| {
+                                cx.update_entity(&page, |page: &mut Self, cx| page.paste(item, cx))
+                            }),
+                    ),
             )
             .child(
                 h_flex()
                     .w_full()
                     .gap_3()
                     .px_2()
-                    // 「新对话」放在输入框里这一行的最左边；还没有对话时点是灰的
+                    // 附件类的三个按钮在这一行的最左边，然后是「新对话」（还没有对话时是灰的）
+                    .child(
+                        Button::new("chat-shot")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Camera)
+                            .label("截图")
+                            .disabled(capturing)
+                            .on_click(cx.listener(|this, _ev, window, cx| this.capture_screen(window, cx))),
+                    )
+                    .child(
+                        Button::new("chat-region")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Crop)
+                            .label("选区")
+                            .disabled(capturing)
+                            .on_click(cx.listener(|this, _ev, window, cx| this.pick_region(window, cx))),
+                    )
+                    .child(
+                        Button::new("chat-attach")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Paperclip)
+                            .label("附件")
+                            .on_click(cx.listener(|this, _ev, _w, cx| this.pick_files(cx))),
+                    )
                     .child(
                         Button::new("chat-new")
                             .ghost()
@@ -916,11 +1368,231 @@ impl ChatPage {
             )
             .into_any_element()
     }
+
+    /// 输入框上方的附件栏：还没发出去的附件（图片是缩略图，其它是「图标 + 文件名」）和框选的区域。
+    /// 什么都没有时返回空。
+    fn render_attachment_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.attachments.is_empty() && self.region.is_none() && !self.capturing {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let mut row = h_flex().w_full().flex_wrap().gap_2().pb_1();
+        if let Some((_, _, w, h)) = self.region {
+            row = row.child(
+                h_flex()
+                    .gap_1p5()
+                    .pl_2()
+                    .pr_0p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .child(Icon::new(IconName::Crop).size_3p5().text_color(theme.muted_foreground))
+                    .child(div().text_color(theme.foreground).child(format!("选区 · {w}×{h}")))
+                    .child(
+                        Button::new("chat-region-clear")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::X)
+                            .on_click(cx.listener(|this, _ev, _w, cx| this.clear_region(cx))),
+                    ),
+            );
+        }
+        for (index, attachment) in self.attachments.iter().enumerate() {
+            row = row.child(self.render_chip(index, attachment, cx));
+        }
+        let hint = if self.capturing {
+            Some("正在截图或选区，按 Esc 取消…")
+        } else if self.region.is_some() {
+            Some("发送时会带上这块区域当前的内容")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint.to_string()),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
+    /// 附件栏里的一个附件。图片是方形缩略图，其它是带图标的小块；右上角有去掉它的按钮。
+    fn render_chip(&self, index: usize, attachment: &Attachment, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let remove = cx.listener(move |this, _ev, _w, cx| this.remove_attachment(index, cx));
+        let close = Button::new(("chat-attach-remove", index as u64))
+            .ghost()
+            .compact()
+            .icon(IconName::X)
+            .on_click(remove);
+        if attachment.artifact.kind == ArtifactKind::Image {
+            let picture = match self.previews.get(attachment.path()) {
+                Some(Preview::Image(preview)) => img(Arc::clone(preview))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                _ => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::Image).size_4().text_color(theme.muted_foreground))
+                    .into_any_element(),
+            };
+            return div()
+                .id(("chat-attach", index as u64))
+                .relative()
+                .size(px(CHIP_EDGE))
+                .flex_none()
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .child(picture)
+                .child(div().absolute().top_0().right_0().child(close))
+                .into_any_element();
+        }
+        let icon = match attachment.artifact.kind {
+            ArtifactKind::Audio => IconName::Music,
+            _ => IconName::File,
+        };
+        h_flex()
+            .id(("chat-attach", index as u64))
+            .max_w(px(260.))
+            .gap_1p5()
+            .pl_2()
+            .pr_0p5()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .text_xs()
+            .child(Icon::new(icon).size_3p5().text_color(theme.muted_foreground))
+            .child(div().min_w_0().truncate().text_color(theme.foreground).child(attachment.label().to_string()))
+            .child(close)
+            .into_any_element()
+    }
 }
 
 fn config_mtime() -> Option<SystemTime> {
     // 接口配置在设置文件里；主题、线程数这些改动也会动这个文件，多读一次配置不算什么
     crate::settings::settings_mtime()
+}
+
+/// 附件和选区用的识别引擎：设置里选的那一个。
+fn current_backend() -> BackendType {
+    crate::settings::AppSettings::load()
+        .selected_backend
+        .map(|name| crate::pages::ocr::backend_from_name(&name))
+        .unwrap_or_else(crate::pages::ocr::default_backend)
+}
+
+/// 在常驻线程上识别一张图片。
+async fn ocr_image(jobs: &Sender<OcrJob>, image: image::DynamicImage) -> Result<String, String> {
+    let (tx, rx) = smol::channel::bounded(1);
+    jobs.send(OcrJob::ImageOcr {
+        image,
+        backend: current_backend(),
+        resp: tx,
+    })
+    .map_err(|_| "识别线程不可用".to_string())?;
+    match rx.recv().await {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("识别线程已退出".to_string()),
+    }
+}
+
+/// 读一块选区此刻的内容：截图存进会话的附件目录，再识别出文字。哪一步没成都记在 `error` 里，
+/// 这一轮照样能发。
+async fn read_region(jobs: &Sender<OcrJob>, region: Region, session: Option<&str>) -> RegionSnapshot {
+    let mut snapshot = RegionSnapshot {
+        region,
+        image: None,
+        error: None,
+    };
+    let image = match crate::capture::capture_region(jobs, region).await {
+        Ok(image) => image,
+        Err(e) => {
+            snapshot.error = Some(e);
+            return snapshot;
+        }
+    };
+    match session {
+        Some(session) => {
+            let data_dir = crate::settings::data_dir();
+            let name = format!("选区-{}", paths::now_local().clock());
+            let saved = match paths::unused_path_in(&paths::attachment_dir_in(&data_dir, session), &name, "png") {
+                Ok(path) => crate::images::save_png(&image, &path)
+                    .map(|_| path)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match saved {
+                Ok(path) => {
+                    let mut shot = Attachment::new(
+                        ArtifactKind::Image,
+                        path,
+                        format!("选区 · {}×{}", image.width(), image.height()),
+                    );
+                    shot.artifact.width = Some(image.width());
+                    shot.artifact.height = Some(image.height());
+                    shot.bytes = std::fs::metadata(shot.path()).map(|meta| meta.len()).unwrap_or(0);
+                    snapshot.image = Some(shot);
+                }
+                Err(e) => snapshot.error = Some(format!("选区的画面存不下来：{e}")),
+            }
+        }
+        None => snapshot.error = Some("会话还没有开始，存不下这一刻的画面".to_string()),
+    }
+    // 识别不出来（引擎没装好）就不带识别文字，模型会知道
+    let ocr = ocr_image(jobs, image).await.ok();
+    if let Some(shot) = snapshot.image.as_mut() {
+        shot.ocr = ocr;
+    }
+    snapshot
+}
+
+/// 发送前把附件准备好：没识别过的图片识别一遍，文本类文件读出内容。
+async fn prepare_attachment(jobs: &Sender<OcrJob>, attachment: &mut Attachment) {
+    let path = attachment.path().to_path_buf();
+    match attachment.artifact.kind {
+        ArtifactKind::Image if attachment.ocr.is_none() => {
+            let decoded = smol::unblock(move || crate::images::load_image(&path)).await;
+            if let Ok(image) = decoded {
+                if let Ok(text) = ocr_image(jobs, image).await {
+                    attachment.ocr = Some(text);
+                }
+            }
+        }
+        ArtifactKind::File if attachment.text.is_none() && agent_bridge::is_text_file(&path) => {
+            if let Ok(text) = smol::unblock(move || read_text_file(&path)).await {
+                attachment.text = Some(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 文本类文件的内容：按 UTF-8 尽力解码，最多读 1 MB（够两万个字）。
+fn read_text_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(LIMIT).read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if bytes.len() as u64 == LIMIT {
+        // 可能截在某个字的中间：末尾的替换字符去掉
+        while text.ends_with('\u{FFFD}') {
+            text.pop();
+        }
+    }
+    Ok(text)
 }
 
 /// 把会话文件里的记录重放成消息列表：和对话进行时一条一条插进去的结果一样
@@ -932,11 +1604,19 @@ fn replay(records: &[Record]) -> (Vec<Entry>, bool) {
     let mut open = false;
     for record in records {
         match record {
-            Record::Meta { .. } | Record::History { .. } => {}
-            Record::User { text } => {
+            Record::Meta { .. } | Record::History { .. } | Record::Region { .. } => {}
+            Record::User { text, attachments } => {
                 // 上一轮没答完（程序中途被关）就又来了一句：先把那一轮收掉
                 finish_turn(&mut entries, &mut open, Entry::Notice(UNFINISHED.to_string()));
-                entries.push(Entry::User(text.clone()));
+                entries.push(Entry::User {
+                    text: text.clone(),
+                    // 文件已经不存在的附件不带回来
+                    attachments: attachments
+                        .iter()
+                        .filter(|attachment| attachment.path().exists())
+                        .cloned()
+                        .collect(),
+                });
                 entries.push(Entry::Assistant {
                     text: String::new(),
                     pending: true,
@@ -1021,11 +1701,14 @@ mod tests {
     // 这个模块 glob 引入了 gpui_kit：测试模块只导入要用的，不能 `use super::*`（gpui 的 `test` 宏会盖掉 `#[test]`）
     use super::{replay, Entry, ToolState, UNFINISHED};
     use crate::session::{NoticeKind, Record, ToolEnd};
-    use agent::Artifact;
+    use agent::{Artifact, ArtifactKind};
     use std::path::PathBuf;
 
     fn user(text: &str) -> Record {
-        Record::User { text: text.into() }
+        Record::User {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
     }
 
     fn assistant(text: &str) -> Record {
@@ -1091,7 +1774,7 @@ mod tests {
         let (entries, unfinished) = replay(&records);
         assert!(!unfinished);
         assert_eq!(entries.len(), 5);
-        assert!(matches!(&entries[0], Entry::User(text) if text == "把「你好」读出来"));
+        assert!(matches!(&entries[0], Entry::User { text, .. } if text == "把「你好」读出来"));
         match &entries[1] {
             Entry::Tool { name, state, artifacts, .. } => {
                 assert_eq!(name, "app_tts");
@@ -1102,7 +1785,7 @@ mod tests {
             other => panic!("第二项应该是工具行：{other:?}"),
         }
         assert!(matches!(&entries[2], Entry::Assistant { text, pending: false } if text == "读好了。"));
-        assert!(matches!(&entries[3], Entry::User(text) if text == "再来一次"));
+        assert!(matches!(&entries[3], Entry::User { text, .. } if text == "再来一次"));
         assert!(matches!(&entries[4], Entry::Notice(text) if text == "已停止"));
         let _ = std::fs::remove_file(&keep);
     }
@@ -1143,10 +1826,44 @@ mod tests {
         assert_eq!(entries.len(), 7);
         assert!(matches!(&entries[1], Entry::Tool { state: ToolState::Stopped, .. }));
         assert!(matches!(&entries[2], Entry::Notice(text) if text == UNFINISHED));
-        assert!(matches!(&entries[3], Entry::User(text) if text == "第二问"));
+        assert!(matches!(&entries[3], Entry::User { text, .. } if text == "第二问"));
         assert!(matches!(&entries[4], Entry::Assistant { text, pending: false } if text == "第二答"));
-        assert!(matches!(&entries[5], Entry::User(text) if text == "第三问"));
+        assert!(matches!(&entries[5], Entry::User { text, .. } if text == "第三问"));
         assert!(matches!(&entries[6], Entry::Error(text) if text == "接口返回 401"));
+    }
+
+    /// 用户消息带的附件跟着消息回来；文件已经不在的不带；选区记录不产生消息
+    #[test]
+    fn replay_brings_attachments_back_with_their_message() {
+        let keep = std::env::temp_dir().join(format!("miaocr-replay-attach-{}.png", std::process::id()));
+        std::fs::write(&keep, b"png").unwrap();
+        let gone = PathBuf::from("Z:/miaocr/不存在的附件.pdf");
+        let mut shot = crate::agent_bridge::Attachment::new(ArtifactKind::Image, keep.clone(), "截图-181520.png");
+        shot.ocr = Some("文件  编辑".into());
+        let pdf = crate::agent_bridge::Attachment::new(ArtifactKind::File, gone.clone(), "说明.pdf");
+        let records = vec![
+            Record::Region {
+                region: Some((0, 0, 800, 600)),
+            },
+            Record::User {
+                text: "这两份材料说了什么".into(),
+                attachments: vec![shot.clone(), pdf],
+            },
+            assistant("第一份是一张截图。"),
+        ];
+        let (entries, unfinished) = replay(&records);
+        assert!(!unfinished);
+        assert_eq!(entries.len(), 2);
+        match &entries[0] {
+            Entry::User { text, attachments } => {
+                assert_eq!(text, "这两份材料说了什么");
+                assert_eq!(attachments.len(), 1, "文件不在的附件不带回来");
+                assert_eq!(attachments[0], shot);
+            }
+            other => panic!("第一项应该是用户消息：{other:?}"),
+        }
+        assert!(matches!(&entries[1], Entry::Assistant { text, pending: false } if text == "第一份是一张截图。"));
+        let _ = std::fs::remove_file(&keep);
     }
 }
 
@@ -1179,9 +1896,10 @@ impl Render for ChatPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 播放出错时要弹通知，得有窗口句柄
         self.window = Some(window.window_handle());
-        if std::mem::take(&mut self.send_requested) && !self.busy {
+        if std::mem::take(&mut self.send_requested) && !self.busy && !self.preparing && !self.capturing {
+            // 只有附件、或者只框了选区，没写文字也能发
             let text = self.input.read(cx).value().trim().to_string();
-            if !text.is_empty() {
+            if !text.is_empty() || !self.attachments.is_empty() || self.region.is_some() {
                 self.submit(text, cx);
             }
         }

@@ -45,6 +45,44 @@ pub fn monitor_of(_region: Option<(i32, i32, u32, u32)>) -> Option<((i32, i32, i
     None
 }
 
+/// 某块屏幕区域（物理像素）所在显示器的完整范围 `(x, y, w, h)`，含任务栏——「截整个屏幕」用。
+/// [`monitor_of`] 给的是不含任务栏的可用区域。取不到时返回 `None`。
+#[cfg(target_os = "windows")]
+pub fn monitor_bounds(region: (i32, i32, u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let (x, y, w, h) = region;
+    let center = POINT {
+        x: x + w as i32 / 2,
+        y: y + h as i32 / 2,
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let full = info.rcMonitor;
+        Some((
+            full.left,
+            full.top,
+            (full.right - full.left).max(1) as u32,
+            (full.bottom - full.top).max(1) as u32,
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn monitor_bounds(_region: (i32, i32, u32, u32)) -> Option<(i32, i32, u32, u32)> {
+    None
+}
+
 /// 路径所在磁盘的可用字节数。取不到时返回 `None`。
 #[cfg(target_os = "windows")]
 pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
