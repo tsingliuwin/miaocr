@@ -2,7 +2,8 @@
 
 喵Agent（喵OCR）— Rust 实现的本地小模型工具箱：以实时屏幕选区 OCR 起步，正在扩展为
 「集成多种本地小模型并做成各种应用」的产品，长期方向是「OCR 为眼睛、LLM 为大脑、工具为手」
-的屏幕智能助手。界面用 gpui-kit 0.13（gpui-pre 0.3.16 + gpui-component 0.13）。
+的屏幕智能助手。界面用 gpui-kit 1.0（官方 gpui 0.3.0 + gpui-component 1.0 + gpui-base 1.0；2026-12-18 从 0.13 升上来，
+依赖只写 `gpui-kit = "~1.0"`，以后升小版本前先读它的发版说明——官方 GPUI 的升级只出现在 1.x 的小版本里，会连带改接口）。
 
 ## 必读文档
 
@@ -135,7 +136,10 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
     视口的中心位置每帧由一块 `canvas` 在布局时记下来（`ImagePreview::centre`）；
   - 预览开着时窗口拖不动（标题栏被盖住，遮罩没做成拖拽区：做成拖拽区以后真实鼠标点遮罩就不是客户端点击、关不了了）；
   缩略图和波形在后台解码、按文件路径缓存在页面上；同一时间只放一段音频，新开对话时停掉。
-  助手回复用组件的 `TextView::markdown` 排版（每条带唯一 id，元素 id 重复 debug 构建会 panic）；工具行显示应用的中文名，
+  助手回复用组件的 `TextView::markdown` 排版（每条带唯一 id，元素 id 重复 debug 构建会 panic），外面不套带边框的气泡：
+  用 `BubbleVariant::Ghost`（组件给的「没有边框、底色和内边距」的样式，文字占满整栏），左右各留 `px_3`，
+  文字和下面工具行的图标、卡片的左边对齐（用户 2026-12-18 要求去掉回复的边框；「正在思考…」的提示块和出错的红底块没动）。
+  工具行显示应用的中文名，
   状态只用行首的图标表示（完成是绿色对勾、失败是红叉、已停止是灰色禁止符、调用中是转圈的加载图标 `Spinner`），
   不写状态字、不画边框（用户 2026-12-18 要求）；音频卡也不画边框，用 `muted` 底色衬出来（同一天要求）。
   消息列表的滚动区域是自己搭的（`render_scroller`，原因见下面 gpui 一节里 `overflow_y_scrollbar()` 那条）：
@@ -174,11 +178,17 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   页面渲染函数也是私有的、拆不出单独的导航或内容区：所以把导航宽度固定成 `NAV_WIDTH`，再用两条和两侧底色相同的细条把线盖住，
   改导航宽度时细条的位置要跟着改。
   左侧导航只列页面、不折叠：分组的 `title` 一旦设了，导航里那一页就会变成能折叠的子菜单，所以分组都不设标题，
-  用 `SettingsPage::heading` 在每组开头放一行标题。项目主打本地模型：百度 AI Studio 云端 OCR 引擎已经整套删掉
+  用 `SettingsPage::heading` 在每组开头放一行标题。导航顶上组件自带的搜索框用 `Settings::searchable(false)` 收起了
+  （只有三页用不上，用户 2026-12-18 说「搜索也暂时隐藏」；要恢复就去掉这一句）。
+  「模型」页的三个输入框边输入边检查，有问题时输入框下面显示一行红字带图标的说明（组件的 `Field::error`，和输入框同宽）：
+  检查规则在 `AgentConfig::base_url_error` / `api_key_error` / `model_error`——地址必须是 `http://` 或 `https://` 开头的完整地址
+  （空着和 `mock://` 开头的调试地址不算错，空着保存时换成默认值），密钥和模型名中间不能夹空白；内容照常保存，检查只管提示。
+  提示文字要控制在一行以内（输入框 256 像素宽，一行大约 18 个汉字），句子长了最后一个字会单独掉到第二行。
+  项目主打本地模型：百度 AI Studio 云端 OCR 引擎已经整套删掉
   （2026-12-17：`vision` 里的云端调用和 `BackendType::BaiduAiStudio`、`settings.json` 的 `baidu_*` 字段、
   Agent 的 OCR 工具里的 `baidu`），以后不要再加云端模型的配置入口。旧设置文件里残留的 `baidu_token` 读取时被忽略，
   `selected_backend` 还指着它的话回落到默认引擎
-- `settings.rs`（`~/.miaocr` 配置：`AppSettings`、`AgentConfig`、旧配置迁移）、`logging.rs`（`logs/run.log`、`logs/panic.log`）、
+- `settings.rs`（`~/.miaocr` 配置：`AppSettings`、`AgentConfig`、旧配置迁移，以及设置页用的三个输入框检查函数）、`logging.rs`（`logs/run.log`、`logs/panic.log`）、
   `images.rs`（图片解码与渲染图转换；`logo()` 是编进程序的猫头图标，源文件是仓库根目录的 `assets/logo.png`，和 exe、托盘图标是同一个；
   `reveal_path` 是各页「所在文件夹」共用的入口）
 - `worker.rs`（把 `App::run` 放到后台线程并回传进度）、`ocr_worker.rs`（常驻 OCR 线程：选区、截屏、OCR）
@@ -198,6 +208,10 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
   cargo build -p miaocr-ui -p miaocr-cli
   ```
+- `miaocr-ui` 默认带着 `driver` 特性（`gpui-kit/driver`，界面验证用的 `gpui_kit::driver`，见下面 gpui 一节）。debug 构建和单测
+  都带着它；**手工构建 release 要加 `--no-default-features`**（`package.ps1` 已经带了），正式包里不要有它——它会把 GPUI 的
+  `test-support` 编进来。就算忘了关也不会出事：driver 只在 debug 构建里、并且设了 `GPUI_KIT_DRIVER` 时才启动。
+  别用 `[target.'cfg(debug_assertions)']` 之类的写法想让它只进 debug：这台机器的 Cargo 1.100 不分 profile，release 里也会启用（试过）
 - **不要用 `-Only -Extra cli` 单独构建命令行**：选中的包不一样，共享依赖的特性集合也跟着变，会把半棵依赖树重编一遍
   （2026-12-17 踩过，好在各套产物互不覆盖，回到默认的构建不丢东西）。要编命令行就用默认的 `.\scripts\build.ps1`。
 - 命令行程序本身：`target\debug\miaocr-cli.exe list`、`miaocr-cli <能力> --help`、`miaocr-cli tts --text "…" -o out.wav`；
@@ -243,6 +257,8 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   设了 `MIAOCR_NO_REVEAL`（=`1`）时各页的「所在文件夹 / 打开所在目录」什么都不做（脚本验证用：点偏了也不往用户屏幕上弹资源管理器）；
   `MIAOCR_HOVER_CARD=消息序号,产出序号[;…]` 让对话里这几张音频卡、图片卡一直按「鼠标停在卡片上」画（脚本验证悬停
   操作区的排版用）；
+  `GPUI_KIT_DRIVER=stdin` 让 debug 构建从标准输入读 `gpui_kit::driver` 的命令来驱动窗口（按元素点击、输入、查询状态，
+  见下面 gpui 一节；不设就没有这一套）；
   `MIAOCR_LIVE_WAV=<音频>` 让实时字幕页不碰麦克风、按实时速度回放这个文件；
   `MIAOCR_DEVICE=gpu` 让 ONNX 模型走 DirectML（实验开关，界面上没有：GT 730 上真实模型跑不了，
   结论见 `docs/ARCHITECTURE.md`「推理设备」）；`MIAOCR_LOG=1` 等同 `--log`，`MIAOCR_LOG=0` 用来压掉设置里的日志开关
@@ -295,8 +311,13 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   改了引擎记得用 `build-audio.ps1` 重编，否则主程序调 `stream_open` 会报「未知方法」。
 - 细节（VAD 分块、句首补静音、取消协议、协议字段）见 `docs/ARCHITECTURE.md`「音频」一节。
 
-### gpui-kit 0.13 的几个坑
+### gpui-kit 1.0（从 0.13 升上来，下面各条仍然成立）的几个坑
 
+- 升级本身（2026-12-18）：1.0.0 把默认后端从 `gpui-pre` 0.3.16 换成 Zed 官方独立发布的 `gpui` 0.3.0，本项目代码一行没改就编过了；
+  新旧构建 15 组页面截图逐像素一致。发版说明里和我们有关的破坏性变更：`IconName` 变成不可穷举匹配、`Colorize::mix` 的系数
+  改成「另一种颜色占的比重」、`SidebarMenu::children` 从替换变成追加（我们只用 `.child(..)`，没受影响）、
+  `Sheet::title` 要 `'static`（没用它）。以后升小版本先对照发版说明里的 Breaking changes 和 Behavior changes。
+  1.0 起 Kit 自己的接口承诺语义化版本，不再变；会变的是它转出来的 GPUI 接口，所以依赖写 `~1.0`。
 - `open_window` 返回 `Task<Result<…>>`，必须 `.detach_and_log_err(cx)`，直接丢弃等于取消开窗。
 - 弹窗（`WindowExt::open_dialog` 这类窗口级覆盖层）挂在窗口的组件根节点上，那个节点要等 `open_window` 的构建闭包返回后才建好：
   在构建闭包里直接开弹窗会 panic（`component window state is missing`），要用 `window.defer` 推迟到这次更新之后。
@@ -375,12 +396,30 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   并且拿旧构建做对照。要看恢复后的头几帧得连拍屏幕（PowerShell 自己的循环一帧要 ~30 ms，太慢，要写进 `Add-Type`
   的 C# 里，用 DIB 段 `BitBlt`，这台机器上一帧 ~33 ms、每帧是一个真实合成帧），按「关闭按钮那块是不是红的」分类；
   被 cloak 的窗口 `WindowFromPoint` 取不到，要到撤掉 cloak 之后才截得到。
-  **这一整套是自研的过渡办法，不要在上面继续加功能**：gpui-kit 0.13 / 1.0.0、gpui-component 0.13 / 1.0.0、上游 gpui 0.3.0
+  **这一整套是自研的过渡办法，不要在上面继续加功能**：gpui-kit 1.0.0（gpui-component 1.0.0、上游 gpui 0.3.0；0.13 也一样）
   都没有托盘、全局快捷键、隐藏窗口；社区 crate `gpui-tray`（0.3.0）只做托盘图标和菜单，没有气泡、快捷键、隐藏窗口。
   以后组件提供了这些能力，就换成组件，并把 `tray.rs` / `win_top.rs` 里对应的部分和上面这些补丁一起删掉；
   在那之前遇到问题只做最小改动。
 - 自绘标题栏的关闭按钮在 Windows 上走原生 `WM_CLOSE`，用 `window.on_window_should_close(cx, |window, cx| -> bool)`
   就能拦下来（返回 false 不关）；组件的 `on_close_window` 只在 Linux 上生效。
-- gpui-pre 0.3.16 的 `PlatformDisplay` 没有 `scale_factor()`，按显示器换算坐标用 `platform::monitor_of`
-  （Win32 `MonitorFromPoint` + `GetDpiForMonitor`）；选区坐标是物理像素，窗口位置是逻辑像素。
+- gpui 0.3.0 的 `Display` 上还取不到缩放（带 `scale_factor()` 的 `PlatformDisplay` trait 没有对外公开），按显示器换算坐标
+  仍用 `platform::monitor_of`（Win32 `MonitorFromPoint` + `GetDpiForMonitor`）；选区坐标是物理像素，窗口位置是逻辑像素。
+- **验证界面优先用 `gpui_kit::driver`**（gpui-kit 1.0 的新能力；2026-12-18 起），按元素定位，不用截图量坐标：
+  - 启动 debug 构建时设 `GPUI_KIT_DRIVER=stdin`，程序从标准输入一行读一条命令、往标准输出回一行 JSON。脚本用 `.tmp/drive.ps1`
+    （临时脚本，丢了按这里的要点重写；用法：`-AppArgs`、`-Steps`、`-OutDir`，步骤之间用 `;` 隔开）：
+    `find:<选择器>`、`click:<目标>`（目标和 `find` 同一种写法）、`type:<文字>`、`key:<键>`、`move`、`drag`、`appearance:light|dark`、
+    `resize:<宽>,<高>`、`frame:<n>`、`wait:毫秒`、`shot:名字`（PrintWindow 截图存 PNG）、`drv:<原始命令>`（如 `drv:scroll 542 471 0 120 pixel`）。
+    选择器：`id:<元素 id>`、`label:"<无障碍名字>"`、`role:<button|switch|dialog|treeitem|slider|multilinetextinput…>`、
+    `within=<祖先 id>`、`nth=<序号>`；返回里有 `bounds`（客户区逻辑像素）、`focused`、`disabled`、`checked`、`expanded`、`value`、`label`，
+    结论直接从 JSON 读。例：`find:role:multilinetextinput` 能看到输入框的 `value` 和 `focused`，`find:id:chat-preview-zoom` 的 `label`
+    就是当前缩放比例，`find:id:chat-preview-layer` 的 `count` 是不是 0 就是预览开没开。
+  - 能被查到的只有组件自带的控件（按钮、输入框、开关、侧栏菜单项、设置项……）和我们自己登记过的元素。自己写的、验证时要点或要读的
+    元素在 `.id(..)` 之后调 `.test_support()`（`gpui_kit::TestSupportExt`，要放在 `track_focus` 前面才看得到焦点；没开 `test-support`
+    特性时是空操作，release 不受影响）。已登记的：图片卡 `chat-art-<消息>-<产出>-open`、`chat-preview-layer` / `-view` / `-zoom`。
+  - Windows 上 driver 截不了图（没有离屏渲染器），像素级的检查仍然 `shot:` + `png_px.py`；socket 传输也只支持 Unix，这里只用 stdin。
+    往 stdin 管道里写中文前要把 `[Console]::InputEncoding` 设成 UTF-8（`drive.ps1` 已经做了）。
+  - 它**不解决**「真实鼠标正好落在测试窗口里」的问题：Windows 照样会把真实位置补发给窗口，悬停类的验证仍然用调试开关强制状态。
+  - 自己画的控件没有无障碍名字就读屏念不出来，也查不到：图标按钮给 `.tooltip(..)`（1.0 起名字取自提示），`Switch` / `ToggleGroup` /
+    `Slider` / `Button` 给 `.accessibility_label(..)`（2026-12-18 用 driver 把各页查了一遍，没有名字的都补上了；新加控件时照做）。
+    审查的办法：各页跑一遍 `find:role:button;find:role:switch;…`，看 `label=` 为空的有哪几个。
 - 在 glob 引入了 `gpui_kit` 的模块里写单测，断言里比较 `&str` 时注意迭代切片得到的 `&&str` 要先解引用。

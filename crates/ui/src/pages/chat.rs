@@ -1428,6 +1428,9 @@ impl ChatPage {
         let mask = theme.overlay.alpha(1. - (1. - theme.overlay.a) * (1. - theme.overlay.a));
         div()
             .id("chat-preview-layer")
+            // 登记给 gpui_kit::driver 和界面测试：按 id 能查到这一层在不在、焦点在不在它上面
+            // （没开 test-support 特性时这一步什么也不做；要放在 track_focus 前面才看得到焦点）
+            .test_support()
             .absolute()
             .inset_0()
             // 盖住的那部分收不到鼠标事件：滚轮、点击、悬停都停在这一层
@@ -1497,6 +1500,7 @@ impl ChatPage {
         .size_full();
         div()
             .id("chat-preview-view")
+            .test_support()
             .absolute()
             .left(px(layout.left))
             .top(px(layout.top))
@@ -1625,10 +1629,14 @@ impl ChatPage {
             )
             .child(
                 div()
+                    .id("chat-preview-zoom")
+                    .test_support()
                     .w(px(48.))
                     .text_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
+                    // 无障碍名字就是显示的比例：验证脚本按 id 能直接读到现在是百分之几
+                    .aria_label(shown.clone())
                     .child(shown),
             )
             .child(
@@ -1823,9 +1831,12 @@ impl ChatPage {
                             .child("正在思考…"),
                     )
                 } else {
-                    // 回复按 Markdown 排：诗的换行、列表、代码块才显示得对
+                    // 回复按 Markdown 排：诗的换行、列表、代码块才显示得对。
+                    // 回复不套气泡：没有边框和底色，文字直接排在页面上（组件的 Ghost 样式）；
+                    // 左右各留 12 像素，文字和下面工具行的图标、卡片的左边对齐
                     Bubble::new()
-                        .with_variant(BubbleVariant::Outline)
+                        .with_variant(BubbleVariant::Ghost)
+                        .px_3()
                         .child(TextView::markdown(("chat-md", index as u64), text.clone()))
                 };
                 Message::new()

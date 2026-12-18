@@ -20,7 +20,8 @@
   同一套参数、同一份 JSON。要改「agent 能做什么、参数怎么给」，改注册表或 `crates/cli`，不在别处另写一套。
   各工具页仍然在进程内直接调 `App::run`（要进度、能取消、结果直接拿在手里）。
 
-界面基于 **gpui-kit 0.13（gpui-pre 0.3.16 + gpui-component 0.13 + gpui-base 0.13）**。
+界面基于 **gpui-kit 1.0（官方 gpui 0.3.0 + gpui-component 1.0 + gpui-base 1.0）**；2026-12-18 从 0.13 升上来，
+代码没有改动，新旧构建的页面截图逐像素一致。debug 构建带着 `gpui_kit::driver`（按元素驱动窗口做界面验证），正式包不带。
 系统提示词组装借鉴 **DeepSeek Harness**：有序分片（order 分带）、严格变量插值（fail loud）、
 动态上下文分离、工具 schema 与指导同源。
 
@@ -610,7 +611,7 @@ Release 的 tag，发新版时要一起改。
 
 | 项 | 状态 |
 |---|---|
-| gpui-kit 0.13（gpui-pre 0.3.16 + gpui-component 0.13）| ✅ |
+| gpui-kit 1.0（官方 gpui 0.3.0 + gpui-component 1.0；2026-12-18 从 0.13 升级）| ✅ |
 | `modelhub`：清单、下载（续传 / 校验 / 镜像）、状态仓库 | ✅ 已登记 14 个包：9 个视觉模型包 + 音频引擎包（zip，自动解压）+ SenseVoice / Silero VAD / Kokoro / 流式 Zipformer |
 | `infer`：ort 初始化、SessionCache（LRU）、张量 / 图像工具 | ✅ CPU 路径；GPU（DirectML）已接线但没进界面：GT 730 上真实模型跑不了，只留 `MIAOCR_DEVICE=gpu` 实验开关（见 §6「推理设备」） |
 | 打包与发版（`package.ps1`、`release.yml`） | ✅ 本地 `package.ps1` 全量跑通（约 16 分钟）：release 构建 + 音频引擎 + 两个 zip；打包目录里的程序启动后能找到 `audio-engine\` 里的引擎。GitHub Actions 的工作流改了，还没在远端跑过 |
@@ -623,7 +624,7 @@ Release 的 tag，发新版时要一起改。
 | 命令行 `miaocr-cli`（`crates/cli`） | ✅ 每个能一次跑完的应用一个子命令，由注册表生成；`list`、`models list/download/remove/verify`、`--json`、`-` 读 stdin、`-o -` 写 stdout、缺模型时报 `missing_packs` 并给出下载命令。实测（debug 构建、真实模型）：`models list` 76 毫秒，OCR 一张图 0.5 秒，去背景 2.3 秒，语音识别 5.7 秒音频 2.2 秒，语音合成 5.7 秒音频 7.6 秒（其中加载模型约 3 秒） |
 | 问 AI 界面 + 应用注册成 Agent 工具（`tools::AppToolAdapter`） | ✅ 应用工具是 `miaocr-cli` 的客户端；工具产出的音频、图片在对话里是能放、能看的卡片（鼠标停在卡片上时外侧出现「打开所在文件夹」，不再用系统的程序打开；2026-12-18 改），助手回复按 Markdown 排版，新消息到了滚到底。模拟接口下端到端验证（2026-12-17：问 AI → `app_tts` / `app_superres` → 命令行 → 卡片，浅色 / 深色截图都核对过；点「停止」后命令行子进程被结束、不留孤儿进程）。每一轮都记进 `sessions/<会话id>.jsonl`，启动时恢复上一次的对话并接着写：模拟接口下验证过（对话 → 会话文件里的各种记录 → 产出文件名带会话 id → 重启后对话和卡片原样恢复 → 再问一轮续写进同一个文件）。真实大模型接口还没用真 Key 跑过 |
 | Windows 原生选区（截图覆盖层 + 压暗 + 十字线 + 放大镜，多屏）| ✅ |
-| 单元测试 | ✅ 2026-12-18 全量 258 项通过（单测 252：agent 24、apps 32、tools 14、ui 55、miaocr-cli 32、infer 14、modelhub 9、vision 50、audio 22；另有 5 个音频集成测试（含流式识别）和 1 个冒烟测试） |
+| 单元测试 | ✅ 2026-12-18 全量 259 项通过（单测 253：agent 24、apps 32、tools 14、ui 56、miaocr-cli 32、infer 14、modelhub 9、vision 50、audio 22；另有 5 个音频集成测试（含流式识别）和 1 个冒烟测试） |
 | 音频引擎 `audio-engine`（sherpa-onnx 2.0.4 子进程，行式 JSON 协议） | ✅ 命令行与协议两种用法；转写、合成、VAD、取消都已验证 |
 | `audio` crate（引擎客户端、解码、重采样、WAV、录音、播放） | ✅ cpal 录音 / 播放在各自线程；集成测试需真实引擎（默认跳过） |
 | 语音识别页 / 语音合成页 | ✅ 文件与录音转写（时间戳、TXT / SRT 导出）、音色与语速、试听、保存 WAV |

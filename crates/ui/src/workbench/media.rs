@@ -249,6 +249,8 @@ pub(crate) fn image_card(
             .id(SharedString::from(format!("{id}-open")))
             .cursor_pointer()
             .on_click(move |event, window, cx| on_open(event, window, cx))
+            // 登记给 gpui_kit::driver 和界面测试（点卡片打开预览，是预览的入口）；没开 test-support 特性时什么也不做
+            .test_support()
             .into_any_element(),
         None => card.into_any_element(),
     };

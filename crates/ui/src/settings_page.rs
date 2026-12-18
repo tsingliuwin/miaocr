@@ -1,12 +1,15 @@
 //! 设置：标题栏的设置图标打开的圆角弹窗。弹窗用 gpui-component 的 `Dialog`，里面是组件自带的
-//! `Settings`：左侧是可以搜索的导航（只有页面，不折叠出分组的子项），右侧是分组后的设置项。改动即时保存到 `~/.miaocr/settings.json`
-//!（「问 AI」的大模型接口也在这个文件里，见 `settings.rs`）。页面是 通用 / 模型 / 关于（快捷键在「通用」里）；项目主打本地模型，
+//! `Settings`：左侧是导航（只有页面，不折叠出分组的子项；组件自带的搜索框暂时收起，用户 2026-12-18 定的），
+//! 右侧是分组后的设置项。改动即时保存到 `~/.miaocr/settings.json`
+//!（「问 AI」的大模型接口也在这个文件里，见 `settings.rs`；填错的输入框下面会显示红色的错误说明）。
+//! 页面是 通用 / 模型 / 关于（快捷键在「通用」里）；项目主打本地模型，
 //! 百度 AI Studio 那套云端 OCR 配置不在设置里（字段还留在 `settings.json` 里，供那个引擎继续用）。
 
 use std::path::Path;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup};
+use gpui_kit::component::form::Field;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
     RenderOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
@@ -15,6 +18,7 @@ use gpui_kit::component::setting::{
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::{AxisExt as _, Icon, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{h_flex, AppShell};
@@ -33,7 +37,7 @@ const NAV_WIDTH: Pixels = px(180.);
 
 pub struct SettingsPage {
     settings: Entity<AppSettings>,
-    /// 左侧导航选中的页面和搜索词。
+    /// 左侧导航选中的页面。
     state: Entity<SettingsState>,
     shell: Option<WeakEntity<AppShell>>,
     /// 主窗口现在是不是置顶。开关显示用；真正的状态在 `AppShell` 里。
@@ -148,6 +152,8 @@ impl SettingsPage {
             .child(
                 Settings::new("app-settings")
                     .state(&self.state)
+                    // 只有三个页面，搜索框用不上，先收起（组件默认在导航顶上放一个搜索框）
+                    .searchable(false)
                     .sidebar_width(NAV_WIDTH)
                     .sidebar_size_range(NAV_WIDTH..NAV_WIDTH)
                     .sidebar_style(&nav)
@@ -196,6 +202,7 @@ impl SettingsPage {
                         ThemeSetting::Dark,
                     ];
                     ToggleGroup::new("settings-theme")
+                        .accessibility_label("主题")
                         .segmented()
                         .single()
                         .child(
@@ -238,6 +245,8 @@ impl SettingsPage {
                 let shell = self.shell.clone();
                 move |_options, _window, _cx| {
                     Switch::new("settings-topmost")
+                        // 自己画的开关不会从设置项带上名字：无障碍名字要自己给
+                        .accessibility_label("窗口置顶")
                         .checked(topmost)
                         .on_click({
                             let shell = shell.clone();
@@ -342,9 +351,9 @@ impl SettingsPage {
             .group(
                 SettingGroup::new()
                     .item(Self::heading("接口"))
-                    .item(Self::input_item("接口地址", &self.input_base_url))
-                    .item(Self::input_item("API Key", &self.input_api_key))
-                    .item(Self::input_item("模型", &self.input_agent_model)),
+                    .item(Self::input_item("接口地址", &self.input_base_url, AgentConfig::base_url_error))
+                    .item(Self::input_item("API Key", &self.input_api_key, AgentConfig::api_key_error))
+                    .item(Self::input_item("模型", &self.input_agent_model, AgentConfig::model_error)),
             )
     }
 
@@ -405,18 +414,24 @@ impl SettingsPage {
                             .ghost()
                             .compact()
                             .icon(IconName::FileText)
+                            .tooltip("打开日志文件")
                             .on_click({
-                            let log_path = log_path.clone();
-                            move |_ev, _w, cx| crate::images::reveal_path(&log_path, cx)
-                        }),
+                                let log_path = log_path.clone();
+                                move |_ev, _w, cx| crate::images::reveal_path(&log_path, cx)
+                            }),
                     );
                 }
-                row.child(Switch::new("settings-debug-log").checked(log_on).on_click({
-                    let entity = entity.clone();
-                    move |checked, _window, cx| {
-                        entity.update(cx, |this, cx| this.set_debug_log(*checked, cx));
-                    }
-                }))
+                row.child(
+                    Switch::new("settings-debug-log")
+                        .accessibility_label("记录调试日志")
+                        .checked(log_on)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |checked, _window, cx| {
+                                entity.update(cx, |this, cx| this.set_debug_log(*checked, cx));
+                            }
+                        }),
+                )
             }
         })
         .id("settings-log-item");
@@ -472,6 +487,7 @@ impl SettingsPage {
                     .ghost()
                     .compact()
                     .icon(IconName::FolderOpen)
+                    .tooltip("打开所在文件夹")
                     .on_click({
                         let dir = dir.to_path_buf();
                         move |_ev, _w, cx| crate::images::reveal_path(&dir, cx)
@@ -494,20 +510,31 @@ impl SettingsPage {
 
     /// 带标题的输入框。密钥类的输入框在创建时已经设成掩码显示。
     /// 宽度和禁用状态照组件自带文本字段的做法来（横排时固定宽度，竖排时占满）。
-    fn input_item(title: &'static str, input: &Entity<InputState>) -> SettingItem {
+    /// `check` 看当前输入的内容有没有明显的错误：有就在输入框下面显示一句红色说明（组件的 `Field::error`，
+    /// 带图标），边输入边更新；内容照常保存。
+    fn input_item(
+        title: &'static str,
+        input: &Entity<InputState>,
+        check: fn(&str) -> Option<String>,
+    ) -> SettingItem {
         let input = input.clone();
         let label: SharedString = title.into();
         SettingItem::new(
             title,
-            SettingField::render(move |options: &RenderOptions, _window, _cx| {
+            SettingField::render(move |options: &RenderOptions, _window, cx| {
+                let error = check(&input.read(cx).value());
                 let this = Input::new(&input)
                     .aria_label(label.clone())
                     .disabled(options.is_disabled())
                     .with_size(options.size());
+                // 说明行和输入框同宽，长句子在输入框的宽度里折行
+                let field = Field::new()
+                    .label_indent(false)
+                    .when_some(error, |this, error| this.error(error));
                 if options.layout().is_horizontal() {
-                    this.w_64().into_any_element()
+                    field.w_64().child(this.w_64()).into_any_element()
                 } else {
-                    this.w_full().into_any_element()
+                    field.w_full().child(this.w_full()).into_any_element()
                 }
             }),
         )

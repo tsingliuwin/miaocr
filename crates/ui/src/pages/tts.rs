@@ -518,7 +518,7 @@ impl TtsPage {
             h_flex()
                 .w_full()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(Slider::new(&self.speed)))
+                .child(div().flex_1().min_w_0().child(Slider::new(&self.speed).accessibility_label("语速")))
                 .child(
                     div()
                         .flex_none()

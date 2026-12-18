@@ -705,7 +705,7 @@ impl ToolPage {
                             .text_color(theme.muted_foreground)
                             .child(label.clone()),
                     )
-                    .child(div().flex_1().min_w_0().child(Slider::new(state)))
+                    .child(div().flex_1().min_w_0().child(Slider::new(state).accessibility_label(label.clone())))
                     .child(
                         div()
                             .flex_none()

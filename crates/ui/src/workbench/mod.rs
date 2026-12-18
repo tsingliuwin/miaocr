@@ -128,6 +128,8 @@ pub(crate) fn threads_stepper(
                 .outline()
                 .compact()
                 .icon(IconName::Minus)
+                // 图标按钮的无障碍名字（读屏软件念出来用），界面上不显示
+                .accessibility_label("减少线程数")
                 .on_click(move |_ev, _w, cx| adjust_threads(&dec, -1, cx)),
         )
         .child(
@@ -143,6 +145,7 @@ pub(crate) fn threads_stepper(
                 .outline()
                 .compact()
                 .icon(IconName::Plus)
+                .accessibility_label("增加线程数")
                 .on_click(move |_ev, _w, cx| adjust_threads(&inc, 1, cx)),
         )
         .into_any_element()

@@ -83,7 +83,9 @@ Write-Host "[1/5] Building release..." -ForegroundColor Yellow
 if ($SkipBuild) {
     Write-Host "  skipped (-SkipBuild)，直接打包 $ReleaseDir 里现成的产物" -ForegroundColor DarkGray
 } else {
-    cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && $callVcvars cargo build --release -p miaocr-ui -p miaocr-cli --offline"
+    # --no-default-features：关掉 miaocr-ui 默认带的 driver（界面验证用的 gpui_kit::driver，
+    # 它会把 GPUI 的 test-support 编进来，正式包里不要；见 crates/ui/Cargo.toml 的 [features]）
+    cmd /c "set `"TMP=$tmp`" && set `"TEMP=$tmp`" && $callVcvars cargo build --release -p miaocr-ui -p miaocr-cli --no-default-features --offline"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  Build FAILED!" -ForegroundColor Red
         exit 1

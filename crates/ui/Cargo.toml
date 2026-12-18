@@ -10,12 +10,21 @@ build = "build.rs"
 name = "miaocr"
 path = "src/main.rs"
 
+[features]
+# 默认带着 gpui_kit::driver：验证脚本按元素定位、点击、输入，驱动真实窗口来检查界面。
+# 它会把 GPUI 的 test-support 编进来，所以正式打包时关掉（package.ps1 用 --no-default-features）；
+# 就算没关也不要紧：driver 只在 debug 构建里、并且设了环境变量 GPUI_KIT_DRIVER 时才启动
+default = ["driver"]
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow = "1"
 agent = { path = "../agent" }
 apps = { path = "../apps" }
 audio = { path = "../audio" }
-gpui-kit = "0.13"
+# 只跟着 1.0.x 走：官方 GPUI 的升级只会出现在 1.x 的小版本里（1.1、1.2…），
+# 那时会连带改掉 gpui_kit::* 转出来的 GPUI 接口，要看过发版说明再升
+gpui-kit = "~1.0"
 image = "0.25"
 # 接 gpui 内部日志用的 log 门面（本来就在依赖树里）
 log = "0.4"
@@ -30,6 +39,8 @@ serde_json = "1.0"
 smol = "2"
 smallvec = "1"
 tools = { path = "../tools" }
+# 检查设置里的接口地址写得对不对（发请求的 ureq 用的也是这个解析器）
+url = "2"
 vision = { path = "../vision" }
 
 [target.'cfg(target_os = "windows")'.dependencies]

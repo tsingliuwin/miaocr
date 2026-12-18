@@ -7,7 +7,7 @@
 从 v1.2 起，它还是一个**本地小模型工具箱**：OCR、语音识别、语音合成、去背景、超分、公式 / 表格识别都在本机运行，
 并由这些能力组合出截图翻译朗读、实时字幕、证件照等应用。模型按需下载，用不到的不占磁盘。
 
-界面基于 **[gpui-kit 0.13](https://gpui-kit.com)**（GPUI `gpui-pre` 0.3.16 + gpui-component 0.13），Windows / macOS 双平台；
+界面基于 **[gpui-kit 1.0](https://gpui-kit.com)**（Zed 官方 GPUI 0.3.0 + gpui-component 1.0），Windows / macOS 双平台；
 音频引擎和托盘目前只有 Windows 版。
 
 ---
@@ -41,7 +41,7 @@
 
 ```
 miaocr/
-├── crates/ui            界面：侧栏工作台（gpui-kit 0.13），唯一可执行入口，产物 miaocr.exe
+├── crates/ui            界面：侧栏工作台（gpui-kit 1.0），唯一可执行入口，产物 miaocr.exe
 ├── crates/apps          应用注册表：每个本地模型能力是一个 App，侧栏 / 工具页 / 参数表单 / Agent 工具 schema 都由它生成
 ├── crates/vision        「眼睛」：7 引擎 OCR + 跑在 ONNX Runtime 上的视觉模型
 ├── crates/audio         「耳朵和嘴」：音频引擎客户端、解码 / 重采样、录音 / 播放

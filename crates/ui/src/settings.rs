@@ -296,6 +296,48 @@ impl AgentConfig {
             .or_else(|| read_legacy_agent_config(&data_dir))
             .unwrap_or_default()
     }
+
+    /// 接口地址有没有明显的填写错误（设置页的输入框下面显示）：没问题返回 `None`，有问题返回一句说明。
+    /// 空着不算错（保存时换成默认地址）；`mock://` 开头是调试用的模拟接口，也不算错；
+    /// 其余的必须是 `http://` 或 `https://` 开头、带主机名的完整地址，发请求时 ureq 也是这么解析的。
+    pub fn base_url_error(base_url: &str) -> Option<String> {
+        let trimmed = base_url.trim();
+        if trimmed.is_empty() || trimmed.starts_with(crate::agent_bridge::MOCK_BASE_URL) {
+            return None;
+        }
+        let parsed = url::Url::parse(trimmed).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+        });
+        parsed.map_or_else(
+            || Some("地址不对：要以 http:// 或 https:// 开头".to_string()),
+            |_| None,
+        )
+    }
+
+    /// API Key 有没有明显的填写错误：中间夹着空格或换行多半是多复制了别的字符（首尾的空白保存时会去掉）。
+    /// 空着不算错：本地跑的服务（Ollama 这些）不需要密钥。
+    pub fn api_key_error(api_key: &str) -> Option<String> {
+        let trimmed = api_key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed
+            .chars()
+            .any(char::is_whitespace)
+            .then(|| "密钥里有空格或换行，可能多复制了字符".to_string())
+    }
+
+    /// 模型名有没有明显的填写错误：中间不能夹空白。空着不算错（保存时换成默认的模型）。
+    pub fn model_error(model: &str) -> Option<String> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed
+            .chars()
+            .any(char::is_whitespace)
+            .then(|| "模型名里有空格或换行，可能多输入了".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +393,45 @@ mod tests {
         assert!(json.contains(r#""model":"m""#));
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.agent.unwrap().api_key, "k");
+    }
+
+    /// 设置页输入框的检查：空着和调试用的模拟地址不算错，别的地址必须是 http:// 或 https:// 开头的完整地址；
+    /// 密钥和模型名中间不能夹空白
+    #[test]
+    fn agent_fields_report_obvious_mistakes() {
+        for ok in [
+            "",
+            "  ",
+            "https://api.deepseek.com",
+            "http://localhost:11434/v1",
+            "https://host:8443/x?y=1",
+            "mock://env",
+            "  https://api.deepseek.com  ",
+        ] {
+            assert_eq!(AgentConfig::base_url_error(ok), None, "{ok:?}");
+        }
+        for bad in [
+            "api.deepseek.com",
+            "localhost:11434",
+            "https://",
+            "ftp://x.com",
+            "https://a b.com",
+            "https://host:port",
+            "http//x.com",
+        ] {
+            assert!(AgentConfig::base_url_error(bad).is_some(), "{bad:?}");
+        }
+
+        for ok in ["", "sk-abc123", "  sk-abc123  "] {
+            assert_eq!(AgentConfig::api_key_error(ok), None, "{ok:?}");
+        }
+        for bad in ["sk-abc 123", "sk-abc\n123", "sk abc"] {
+            assert!(AgentConfig::api_key_error(bad).is_some(), "{bad:?}");
+        }
+
+        assert_eq!(AgentConfig::model_error(""), None);
+        assert_eq!(AgentConfig::model_error("deepseek-chat"), None);
+        assert!(AgentConfig::model_error("deepseek chat").is_some());
     }
 
     fn temp_data_dir(tag: &str) -> PathBuf {
