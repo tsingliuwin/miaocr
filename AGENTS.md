@@ -241,7 +241,10 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
 - 音频引擎（独立 crate；首次会下载 sherpa-onnx 预编译库，也可用 `-LibDir <…/lib>` 指到本地）：
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-audio.ps1 -LibDir <sherpa-onnx-…-win-x64-shared-MT-Release-lib/lib>`
   产物复制到 `target\debug\`（`miaocr-audio-engine.exe` + 3 个 DLL）。默认构建 Release（Debug 版慢一倍），
-  要调试引擎才加 `-Debug`；打包用 `-Dest release`。只在改了 `crates/audio-engine` 之后才需要重跑
+  要调试引擎才加 `-Debug`；打包用 `-Dest release`。只在改了 `crates/audio-engine` 之后才需要重跑。
+  没传 `-LibDir` 时脚本会把 `SHERPA_ONNX_LIB_DIR` 从环境变量里**删掉**，不能设成空字符串：Windows PowerShell 5.1 里
+  设成空值等于删掉，PowerShell 7（发版 CI 用的）里却留下一个值为空的变量，`sherpa-onnx-sys` 的构建脚本
+  一看到它就去检查这个目录，空路径直接报错（2026-12-22 发版时踩过；本地是 5.1，复现不出来）
 - 发布打包：`.\scripts\package.ps1`（release 构建两个程序 + 音频引擎 + `dist\` 里的散装文件和两个 zip；
   `-SkipBuild` 只打包不构建，`-SkipAudioEngine` 不带引擎，`-OutputDir` 换输出目录）。
   发版是推 `v*` tag 触发 `.github/workflows/release.yml`，它调 `package.ps1 -SkipBuild`，上传 `dist/*.zip`。

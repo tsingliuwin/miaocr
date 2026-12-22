@@ -56,8 +56,11 @@ if ($cargoToml -notmatch 'sherpa-onnx\s*=\s*\{[^}]*version\s*=\s*"=\s*([0-9.]+)"
 $sherpaVersion = $Matches[1]
 $archiveName = "sherpa-onnx-v$sherpaVersion-win-x64-shared-MT-Release-lib.tar.bz2"
 
-$env:SHERPA_ONNX_LIB_DIR = $LibDir
-$env:SHERPA_ONNX_ARCHIVE_DIR = $ArchiveDir
+# 没有值时要把这个环境变量删掉，不能设成空字符串：Windows PowerShell 5.1 里设成空值等于删掉，
+# PowerShell 7 里却会留下一个值为空的变量，sherpa-onnx-sys 的构建脚本一看到它就去检查这个目录，
+# 空路径不存在，直接报错（2026-12-22 发版 CI 上就是这样失败的；发版 CI 用的是 PowerShell 7）。
+if ($LibDir) { $env:SHERPA_ONNX_LIB_DIR = $LibDir } else { Remove-Item Env:\SHERPA_ONNX_LIB_DIR -ErrorAction SilentlyContinue }
+if ($ArchiveDir) { $env:SHERPA_ONNX_ARCHIVE_DIR = $ArchiveDir } else { Remove-Item Env:\SHERPA_ONNX_ARCHIVE_DIR -ErrorAction SilentlyContinue }
 if (-not $LibDir) {
     $cacheDir = Join-Path $root ".tmp\sherpa-onnx-archive"
     $cached = Join-Path $cacheDir $archiveName
