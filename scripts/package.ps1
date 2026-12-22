@@ -134,7 +134,8 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 Copy-Item $exe $DistPath
-$exeSize = [math]::Round((Get-Item $exe).Length / 1 MB, 2)
+# 数字和单位之间不能有空格：Windows 自带的 PowerShell 5.1 不认 `1 MB` 这种写法（脚本报语法错误跑不起来）
+$exeSize = [math]::Round((Get-Item $exe).Length / 1MB, 2)
 Write-Host "  miaocr.exe - $exeSize MB" -ForegroundColor Green
 
 # 命令行程序：问 AI 里的工具靠它执行（按同目录找），别的 agent 也用它。必须和主程序放在一起。
@@ -144,7 +145,7 @@ if (-not (Test-Path $cli)) {
     exit 1
 }
 Copy-Item $cli $DistPath
-$cliSize = [math]::Round((Get-Item $cli).Length / 1 MB, 2)
+$cliSize = [math]::Round((Get-Item $cli).Length / 1MB, 2)
 Write-Host "  miaocr-cli.exe - $cliSize MB" -ForegroundColor Green
 
 # MNN.dll: only needed when using prebuilt MNN (not build-from-source)

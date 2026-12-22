@@ -247,7 +247,11 @@ workspace 里只有 `infer` 直接依赖 `ort`：模型代码通过 `infer::run*
   发版是推 `v*` tag 触发 `.github/workflows/release.yml`，它调 `package.ps1 -SkipBuild`，上传 `dist/*.zip`。
   版本号在 `crates/ui/Cargo.toml` 和 `crates/cli/Cargo.toml` 两处，**发新版时一起改**（`package.ps1` 会核对两边一致）；
   `crates/modelhub/src/catalog.rs` 里 `engine-audio` 的下载地址写着某个 Release 的 tag，发新版时也要一起改；
-  发布说明放 `docs/release-notes/<tag>.md`
+  发布说明放 `docs/release-notes/<tag>.md`。
+  **打 tag 之前先在本地把 `package.ps1 -OutputDir .tmp\dist-check` 完整跑一遍**（约 15 分钟，期间占着构建目录锁）：
+  当前代码在 release 配置下能不能编过、打包脚本能不能跑、包里的程序能不能启动，都在这一步暴露，比让 CI 去撞强。
+  脚本在本地由 Windows PowerShell 5.1 解析，数字和单位之间不能留空格（写 `1MB`，不能写 `1 MB`；发版 CI 用的是 pwsh 7，
+  写错了 CI 不报错、本地却跑不起来，2026-12-18 踩过）；本地打包前先用 `--no-default-features` 的构建参数和 CI 保持一致
 - 需要真实模型的测试默认跳过；设置 `MIAOCR_TEST_MODELS=1` 并指定测试图片后才会跑
   （用到的环境变量见 `docs/ARCHITECTURE.md`「构建与运行」）。改完模型代码要带上真实模型跑一遍。
   音频的集成测试同理：`MIAOCR_TEST_AUDIO=1` + `MIAOCR_AUDIO_ENGINE=<引擎 exe>`（可选 `MIAOCR_TEST_AUDIO_WAV`、

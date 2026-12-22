@@ -43,8 +43,10 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: 构建 release
-        # 命令行程序（miaocr-cli）和主程序一起发：问 AI 里的工具靠它执行
-        run: cargo build --release --locked -p miaocr-ui -p miaocr-cli
+        # 命令行程序（miaocr-cli）和主程序一起发：问 AI 里的工具靠它执行。
+        # --no-default-features：关掉 miaocr-ui 默认带的 driver（界面验证用，会把 GPUI 的 test-support 编进来），
+        # 和 scripts/package.ps1 在本地打包时的构建参数一致
+        run: cargo build --release --locked -p miaocr-ui -p miaocr-cli --no-default-features
 
       - name: 打包（构建音频引擎、复制文件、打 zip）
         shell: pwsh
